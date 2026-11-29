@@ -1,7 +1,7 @@
 {
   "name": "displayxr-auto3d",
   "version": "0.7.15",
-  "sourceCommit": "16aa104a2d3d520195ecfb2705c7124e849c4cc9+dirty",
+  "sourceCommit": "1030de564dd83d422cf732b621498c4c473c97b8",
   "sourceSha256": "498bb6ee14b8efe539a46e4bbd538dea1019da6f0f26d9da8198c99d4ecbd193",
   "files": {
     "dist/auto3d-sentinel.js": {
