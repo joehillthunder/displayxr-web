@@ -1,9 +1,9 @@
-// DisplayXR auto-3D 0.7.14 — built by tools/auto3d-shim/build.mjs from displayxr-web. Do not edit: fix the source, rebuild, re-vendor.
+// DisplayXR auto-3D 0.7.15 — built by tools/auto3d-shim/build.mjs from displayxr-web. Do not edit: fix the source, rebuild, re-vendor.
 (function (cfg, cap, S) {
 'use strict';
 function dxrCore(cfg, cap, S) {
   const TAG = '[dxr-auto3d]';
-  const VERSION = '0.7.14'; // stamped by build.mjs from manifest.json
+  const VERSION = '0.7.15'; // stamped by build.mjs from manifest.json
 
   const DEFAULT_DEPTH = { camera: 0.5, display: 1.0 };
   const DEPTH_MIN = 0.02, DEPTH_MAX = 1;
@@ -29,6 +29,8 @@ function dxrCore(cfg, cap, S) {
     openSceneConvM: 2,      // 'fixed': converge this far in front of the page camera, scene units read as METRES (Marble worlds and most three.js scenes are metric)
     openSceneRealDepth: 0.5, // 'fixed': the camera-rig depth that means the viewer's REAL IPD (ipdFactor 1); less scales the eye separation down (0.25 halves it)
     openWalk: true,       // the walk signal (walkTick); false: off (A/B)
+    recentreKeys: true,   // dev HUD: Enter / Space recentre on the object under the cursor while 3D is live (Ctrl+Alt+Enter / Space always)
+    walkSettleMs: 3000,   // the motion classifier starts this long after the scale is set (a page's intro camera move to frame its model is not a walk; lepoly, 2026-11-28)
     walkEveryFrames: 6,   // the motion classifier samples the page camera this often (session frames)
     walkTravel: 0.5,      // ... walks when its translation NOT explained by a pivot reaches this × the scene's scale (min(convergence, the bounded items' extent)) ...
     walkTurnDeg: 20,      // ... AND it has turned at least this much about a point near itself (|pivot| < walkPivotFrac × that scale): orbits, dollies, pans and turntables never do
@@ -39,6 +41,11 @@ function dxrCore(cfg, cap, S) {
     eyeAnchor: true,      // false: the runtime's views as they come (≤ 0.7.11), harness A/B
     eyeLeanMax: 0.5,
     nominalFallback: [0, 0.1, 0.6], // the nominal viewer (m, display space) when XRDisplayInfo has none: the runtime's on Leia SR + sim_display      // the scaled head deviation never exceeds this × the nearest surface in view (estimator / target scale only): leaning in cannot enter the model
+    comfortFit: true,
+    budgetFront: 0.0014,
+    budgetBack: 0.0042,
+    fitMin: 0.02,
+    autoGlass: true,     // the comfort fit moves the glass into the subject at the budget split (lepoly: an orbit target behind the car); false = the glass stays on the target (A/B)
     displayPivot: true, // display rig: the page's rotations pivot about the virtual display's centre (pivotOffset); false = the portal rides the page camera (0.5.4), harness A/B only
     convRoomPercentile: 0.7, // 'percentile' mode: converge at this percentile of the apparent-size-weighted in-view depths (0.5 = the median; see estimateSubjectDistance). 'fixed' mode reads it only for the scale-sanity note
     noViewsMs: 4000,    // no 2-view frame this long after the layer -> back to 2D, retry later
@@ -57,6 +64,8 @@ function dxrCore(cfg, cap, S) {
     gpuDepthRange: true, // TEST ONLY (A/B): false hands a WebGPU engine the runtime's GL-clip projection as is (no surface.toClip)
     gpuVerified: null,   // TEST ONLY: overrides three-adapter's GPU_VERIFIED (case three-webgpu-newer: a revision above it still converts, with the note)
     gpuClearFix: true,   // TEST ONLY (A/B): false draws three's WebGPURenderer eye pair on its direct (no frame-buffer target) path without the eye-1 clear fix (three-adapter eyeBegin)
+    gpuEyeFb: true,      // WebGPURenderer: a frame-buffer target per eye (three-adapter eyeFrameBuffer); false shares three's one (A/B)
+    centreSort: true,    // three.js: transparent objects sorted once from the page camera for both eyes (three-adapter centreSort); false sorts per eye (A/B)
     pcFootprint: true,  // TEST ONLY (A/B): false leaves the PlayCanvas gsplat footprint shaders (GLSL and WGSL) unpatched
     pcPostEffects: true, // TEST ONLY (A/B): false keeps a PlayCanvas camera with legacy post effects (camera.postEffects) 2D; 'unsplit' converts it with ONE chain over the pair (v0.7.9 runs the chain per eye)
     bindAfterCommit: true, // TEST ONLY (A/B): false creates the layer in the flip task, as v0.7.9 did (one stretched frame at go-live on the panel, #339)
@@ -318,7 +327,9 @@ function dxrCore(cfg, cap, S) {
     const dr = depthRangeFor(st);
     st.near = dr.near; st.far = dr.far;
     try { st.session.updateRenderState({ depthNear: dr.near, depthFar: dr.far }); } catch (e) { /* ignore */ }
-    st.rigScale = null; st.rigScaleWait = null; st.rigDecided = false; // a new activation decides the rig's scale again (setScaleOnce)
+    st.rigScale = null; st.rigScaleWait = null; st.rigDecided = false; st.walkFrom = 0; st.walk = null; // a new activation decides the rig's scale again (setScaleOnce)
+    st.pick = null; st.pickPrev = null; st.pivAt = null; // a picked focus (focusAt) lasts one activation
+    st.fit = 1; st.fitLogged = 0; st.glassK = 1; st.glassLogged = 0; // the comfort fit (comfortTick) is measured again
     estimateConvergence(st, true);
     st.piv = null; // the display rig's pivot re-anchors on the page camera's axis (pivotOffset)
     buildRig(st, ad.rigFov(st));
@@ -537,6 +548,7 @@ function dxrCore(cfg, cap, S) {
       }
       if (!estimateConvergence(st, false, true) && st.stats.xrFrames % (st.rigScale ? 30 : 10) === 0) estimateConvergence(st, false);
       if (!st.openLatched && st.stats.xrFrames % Math.max(1, T.walkEveryFrames | 0) === 0) walkTick(st);
+      if (st.haveViews) { try { comfortTick(st, ad.sampler(st)); } catch (e) { warnOnce('fit', 'comfort fit failed', e); } }
       tickRamp(st, t);
       if (HAS_RIG && st.layer) { try { st.layer.setViewRig(buildRig(st, ad.rigFov(st))); } catch (e) { warnOnce('rig', 'setViewRig failed', e); } }
     }
@@ -624,7 +636,7 @@ function dxrCore(cfg, cap, S) {
       r.position.x = r.position.y = 0; r.position.z = -ds;
       r.orientation.x = r.orientation.y = r.orientation.z = 0; r.orientation.w = 1;
       r.virtualDisplayHeight = 2 * ds * Math.tan(verticalFov / 2);
-      const dep = depthOf('display');
+      const dep = depthOf('display') * fitOf(st);
       r.ipdFactor = dep * k;
       r.parallaxFactor = dep * k;
       r.perspectiveFactor = 1;
@@ -646,13 +658,97 @@ function dxrCore(cfg, cap, S) {
       return rig;
     }
     rig.metersToVirtual = (depthOf('camera') * ds) / 0.5;
-    rig.ipdFactor = k;
-    rig.parallaxFactor = k;
+    rig.ipdFactor = k * fitOf(st);
+    rig.parallaxFactor = k * fitOf(st);
     st.rig = rig;
     return rig;
   }
-  const rigDistance = (st) => Math.max(1e-6, (st.conv.d || 1) * site.convScale);
-  const scaleDistance = (st) => Math.max(1e-6, ((st.rigScale && st.rigScale.d) || st.conv.d || 1) * site.convScale);
+  const fitOf = (st) => (T.comfortFit !== false && st.fit > 0 && !(st.rigScale && st.rigScale.open) ? st.fit : 1);
+  function comfortTick(st, s) {
+    if (T.comfortFit === false || !st.haveViews || !st.rigScale || st.rigScale.open || st.stats.xrFrames % 15) return;
+    const k = rampK(st);
+    if (!(k > 0.2) || !s || !s.forEachBounds) return;
+    const cw = s.cameraPose, vm = s.viewMatrix || invert4(cw);
+    const tanV = s.tanHalfFov !== undefined ? s.tanHalfFov : Math.tan(s.verticalFov / 2), tanH = tanV * (s.aspect || 1);
+    const dref = rigMode() === 'display' ? scaleDistance(st) : rigDistance(st);
+    let zn = Infinity, zf = -Infinity, nb = 0;
+    for (const big of [0.5 * dref, Infinity]) {
+    if (nb) break;
+    s.forEachBounds((x, y, z, r, among, isSplat, box) => {
+      const vx = vm[0] * x + vm[4] * y + vm[8] * z + vm[12], vy = vm[1] * x + vm[5] * y + vm[9] * z + vm[13];
+      const vz = -(vm[2] * x + vm[6] * y + vm[10] * z + vm[14]);
+      if (!(r >= 0) || Math.hypot(vx, vy, vz) <= r || r > big) return; // encloses the camera, or a floor / backdrop / sky (lepoly: a ground disc r 5.3 around a car, glass at 7.8)
+      if (vz + r <= s.near || Math.abs(vx) > tanH * vz + r || Math.abs(vy) > tanV * vz + r) return; // out of view
+      let z0 = vz - r, z1 = vz + r;
+      if (box) { // the box's 8 corners in view depth: the sphere overstates a long object seen side-on
+        const m = box.m, A = box.min, B = box.max;
+        let lo = Infinity, hi = -Infinity;
+        for (let c = 0; c < 8; c++) {
+          const px = c & 1 ? B[0] : A[0], py = c & 2 ? B[1] : A[1], pz = c & 4 ? B[2] : A[2];
+          const wx = m[0] * px + m[4] * py + m[8] * pz + m[12], wy = m[1] * px + m[5] * py + m[9] * pz + m[13], wz = m[2] * px + m[6] * py + m[10] * pz + m[14];
+          const d = -(vm[2] * wx + vm[6] * wy + vm[10] * wz + vm[14]);
+          if (d < lo) lo = d; if (d > hi) hi = d;
+        }
+        if (hi >= lo && isFinite(lo)) { z0 = Math.max(z0, lo); z1 = Math.min(z1, hi); }
+      }
+      if (Math.max(z0, s.near) < zn) zn = Math.max(z0, s.near);
+      if (z1 > zf) zf = z1;
+      nb++;
+    });
+    }
+    if (!(zf > zn)) return;
+    if (T.autoGlass !== false && !st.pick && !(st.rigScale && st.rigScale.open)) {
+      const BF = T.budgetFront, BB = T.budgetBack, [lo, hi] = convRange(s);
+      const g = clamp((1 / BF + 1 / BB) / (1 / (zn * BF) + 1 / (zf * BB)), lo, hi);
+      if (Math.abs(g - dref) > 0.05 * dref) {
+        const K = clamp((st.glassK > 0 ? st.glassK : 1) * g / dref, 0.1, 2);
+        st.glassK += (K - st.glassK) * 0.5; st.piv = null;
+        return; // measured again at the new glass
+      }
+      if (Math.abs(st.glassK - (st.glassLogged || 1)) > 0.05) {
+        st.glassLogged = st.glassK;
+        info(`glass placed for the comfort budget: ${g.toPrecision(3)} units (subject ${zn.toPrecision(3)} to ${zf.toPrecision(3)}; x${st.glassK.toFixed(2)} of the target)`);
+      }
+    }
+    const A = st.V[0].pose, B = st.V[1].pose;
+    if (Math.hypot(A[12] - B[12], A[13] - B[13], A[14] - B[14]) < 1e-9) return;
+    const pf = Math.max(0, -parallaxAt(st, cw, zn)), pb = Math.max(0, parallaxAt(st, cw, zf));
+    const u = (depthOf() / DEFAULT_DEPTH[rigMode()]) * k * fitOf(st);
+    if (!(u > 0)) return;
+    let cr = 1;
+    try { cr = clamp(st.canvas.getBoundingClientRect().width / (window.screen.width || 1), 0.05, 1); } catch (e) { /* ignore */ }
+    const bf = T.budgetFront / cr, bb = T.budgetBack / cr;
+    const pf0 = pf / u, pb0 = pb / u; // at the default depth, unfitted, ramp done
+    const want = clamp(Math.min(1, pf0 > 0 ? bf / pf0 : 1, pb0 > 0 ? bb / pb0 : 1), +T.fitMin || 0.02, 1);
+    const prev = st.fit > 0 ? st.fit : 1;
+    st.fit = prev + (want - prev) * (want < prev ? 0.6 : 0.15);
+    st.fitSpan = [zn, zf];
+    if (Math.abs(want - prev) < 0.02 * prev && Math.abs(st.fit - (st.fitLogged || 0)) > 0.1 * st.fit && now() - (st.fitLogAt || 0) > 2000) {
+      st.fitLogged = st.fit; st.fitLogAt = now();
+      info(`depth fitted to the comfort budget: x${st.fit.toFixed(2)} of the default (subject ${zn.toPrecision(3)} to ${zf.toPrecision(3)} units, glass ${dref.toPrecision(3)})`);
+    }
+  }
+  function parallaxAt(st, cw, z) {
+    const fl = Math.hypot(cw[8], cw[9], cw[10]) || 1;
+    const X = [cw[12] - (cw[8] / fl) * z, cw[13] - (cw[9] / fl) * z, cw[14] - (cw[10] / fl) * z];
+    const nx = [0, 0];
+    for (let i = 0; i < 2; i++) {
+      const e = eyePose(st, i, cw), E = mul4(cw, e), V = invert4(E), P = st.V[i].proj;
+      const vx = V[0] * X[0] + V[4] * X[1] + V[8] * X[2] + V[12], vy = V[1] * X[0] + V[5] * X[1] + V[9] * X[2] + V[13];
+      const vz = V[2] * X[0] + V[6] * X[1] + V[10] * X[2] + V[14], vw = V[3] * X[0] + V[7] * X[1] + V[11] * X[2] + V[15];
+      const cx = P[0] * vx + P[4] * vy + P[8] * vz + P[12] * vw, cwv = P[3] * vx + P[7] * vy + P[11] * vz + P[15] * vw;
+      nx[i] = cwv ? cx / cwv : 0;
+    }
+    return (nx[1] - nx[0]) / 2;
+  }
+  function mul4(a, b) {
+    const o = new Float64Array(16);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+    return o;
+  }
+  const rigDistance = (st) => Math.max(1e-6, (st.conv.d || 1) * site.convScale * glassK(st));
+  const glassK = (st) => (T.autoGlass !== false && st && !st.pick && st.glassK > 0 && !(st.rigScale && st.rigScale.open) ? st.glassK : 1);
+  const scaleDistance = (st) => Math.max(1e-6, ((st.rigScale && st.rigScale.d) || st.conv.d || 1) * site.convScale * glassK(st));
   function setScaleOnce(st, src, raw) {
     if (!st.active) return;
     const S = st.rigScale;
@@ -735,7 +831,8 @@ function dxrCore(cfg, cap, S) {
     const fl = Math.hypot(m[8], m[9], m[10]) || 1;
     const f = [-m[8] / fl, -m[9] / fl, -m[10] / fl];
     let c = null;
-    if (P) {
+    if (st.pivAt) { c = st.pivAt; st.pivAt = null; } // a picked focus (focusAt): the portal centres on it
+    else if (P) {
       const dp = [p[0] - P.p[0], p[1] - P.p[1], p[2] - P.p[2]];
       const u = [f[0] - P.f[0], f[1] - P.f[1], f[2] - P.f[2]];
       const uu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
@@ -779,6 +876,9 @@ function dxrCore(cfg, cap, S) {
   function walkSignal(st) {
     const c = walkHint(st);
     if (c) return c;
+    if (!st.rigScale || st.rigScale.open) { st.walk = null; return null; }
+    if (!st.walkFrom) st.walkFrom = now();
+    if (now() - st.walkFrom < (+T.walkSettleMs || 0)) { st.walk = null; return null; }
     let s = null;
     try { s = st.ad.sampler(st); } catch (e) { s = null; }
     if (!s || !s.cameraPose) return null;
@@ -865,7 +965,7 @@ function dxrCore(cfg, cap, S) {
   }
   function convRange(s) {
     const n = s.near > 0 && isFinite(s.near) ? s.near : 0, f = s.far > n && isFinite(s.far) ? s.far : Infinity;
-    const lo = n * 2, hi = f * 0.9;
+    const lo = n * 1.1, hi = f * 0.9;
     return hi > lo ? [lo, hi] : [0, Infinity];
   }
   function estimateConvergence(st, snap, targetOnly) {
@@ -916,6 +1016,10 @@ function dxrCore(cfg, cap, S) {
     info(`convergence settled: ${d.toPrecision(3)} units (${convText(st)})`);
   }
   function targetDepth(st, s) {
+    if (st.pick) {
+      const z = viewDepth(s, st.pick), [lo, hi] = convRange(s);
+      if (z > lo && z < hi) { st.conv.via = 'picked'; return z; }
+    }
     let t = null;
     try { t = st.ad.target ? st.ad.target(st) : null; } catch (e) { t = null; }
     if (!t || !isFinite(t.x) || !isFinite(t.y) || !isFinite(t.z)) return 0;
@@ -930,6 +1034,31 @@ function dxrCore(cfg, cap, S) {
     if (Math.hypot(vx, vy) / z > 0.25 * tanV) return 0;
     st.conv.via = t.via || null;
     return z;
+  }
+  function viewDepth(s, p) {
+    const vm = s.viewMatrix || invert4(s.cameraPose);
+    return -(vm[2] * p.x + vm[6] * p.y + vm[10] * p.z + vm[14]);
+  }
+  function focusAt(st, p) {
+    const s = st.ad.sampler(st);
+    if (!s) return false;
+    const z = viewDepth(s, p), [lo, hi] = convRange(s);
+    if (!(z > lo && z < hi)) { info(`focus: the picked point (${z.toPrecision(3)} units) is outside ${lo.toPrecision(3)} to ${hi.toPrecision(3)}`); return false; }
+    if (!st.pick) st.pickPrev = st.rigScale;
+    st.pick = { x: p.x, y: p.y, z: p.z };
+    site.convScale = 1;
+    st.rigScale = { d: z, basis: 'picked' };
+    st.pivAt = [p.x, p.y, p.z]; st.piv = null;
+    st.conv.d = z; st.conv.src = 'target'; st.conv.via = 'picked'; st.fitLogged = 0;
+    info(`focus: the picked point is on the glass (${z.toPrecision(3)} units${rigMode() === 'display' ? ', centred in the window' : ''})`);
+    return true;
+  }
+  function clearPick(st) {
+    if (!st || !st.pick) return false;
+    st.pick = null; st.pivAt = null; st.piv = null;
+    st.rigScale = st.pickPrev || null; st.pickPrev = null;
+    info('focus: automatic again');
+    return true;
   }
   function invert4(m) {
     const o = new Float64Array(16);
@@ -1205,9 +1334,22 @@ function dxrCore(cfg, cap, S) {
       if (remember(opts)) save({ convScale: site.convScale });
       notify();
     },
+    focusAt(x, y) {
+      const st = owner;
+      if (!st || !st.active || !st.canvas) return false;
+      const r = st.canvas.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0) || x < r.left || x > r.right || y < r.top || y > r.bottom) return false;
+      let p = null;
+      if (st.ad.pick) { try { p = st.ad.pick(st, ((x - r.left) / r.width) * 2 - 1, 1 - ((y - r.top) / r.height) * 2); } catch (e) { warnOnce('pick', 'pick failed', e); } }
+      if (!p) info('focus: nothing under the cursor' + (st.ad.pick ? '' : ' (no pick for this engine)'));
+      const ok = p ? focusAt(st, p) : (clearPick(st), false);
+      notify();
+      return ok;
+    },
     reset(opts) {
       setDepth(DEFAULT_DEPTH[rigMode()]);
       site.convScale = 1;
+      clearPick(owner);
       if (remember(opts)) save({ depths: { ...site.depths }, convScale: site.convScale });
       notify();
     },
@@ -1238,7 +1380,7 @@ function dxrCore(cfg, cap, S) {
     realSizeFor, fitEyes, virtualizeCanvas, unvirtualizeCanvas,
     buildRig, pivotOffset, eyePose, estimateSubjectDistance, estimateConvergence, invert4, fakeViews,
     makeCover, dropCover, takeOutCover, surfaces, surfaceOf, readGlEye: surfaces.readGlEye,
-    rigMode, depthOf, convSource, convText, rampK, flatNote, statusOf, setEnabled,
+    rigMode, depthOf, convSource, convText, rampK, flatNote, statusOf, setEnabled, fitOf,
   };
   const guard = dxrGuard(core);
   chip = dxrChip(ctl, S);
@@ -1951,7 +2093,7 @@ function dxrDev(core, ctl) {
     if (!enabled) text = 'DXR auto-3D: OFF for this site  (Ctrl+Alt+3)';
     else if (st && st.active) {
       const s = st.stats;
-      text = `DXR auto-3D ● ${HAS_RIG ? rigMode() : 'display'} rig · depth ${depthOf().toFixed(2)} · conv ${(st.conv.d * site.convScale).toPrecision(3)} (${convText(st)})` +
+      text = `DXR auto-3D ● ${HAS_RIG ? rigMode() : 'display'} rig · depth ${depthOf().toFixed(2)}${core.fitOf(st) < 0.995 ? ` (fit x${core.fitOf(st).toFixed(2)})` : ''} · conv ${(st.conv.d * site.convScale).toPrecision(3)} (${convText(st)})` +
         ` · 3D ${s.stereo} · flat ${s.flat} · replay ${s.replays}` +
         (st.nd ? ' · no 3D display for this window' : st.haveViews ? (st.eyesOn ? '' : ' · eyes lost') : ' · waiting for eyes');
     } else if (busy) text = 'DXR auto-3D: converting…';
@@ -1975,6 +2117,36 @@ function dxrDev(core, ctl) {
       default: hit = false;
     }
     if (hit) { e.preventDefault(); e.stopImmediatePropagation(); hud(true); }
+  }, true);
+
+  window.addEventListener('pointerdown', (e) => {
+    if (!(e.ctrlKey && e.altKey) || e.shiftKey || e.metaKey || e.button !== 0) return;
+    const st = core.owner;
+    if (!st || !st.active || !st.canvas) return;
+    const r = st.canvas.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    ctl.focusAt(e.clientX, e.clientY);
+    hud(true);
+  }, true);
+
+  let ptr = null;
+  window.addEventListener('pointermove', (e) => { ptr = [e.clientX, e.clientY]; }, { capture: true, passive: true });
+  window.addEventListener('keydown', (e) => {
+    if ((e.code !== 'Enter' && e.code !== 'NumpadEnter' && e.code !== 'Space') || e.shiftKey || e.metaKey || e.repeat) return;
+    const both = e.ctrlKey && e.altKey;
+    if (!both && (e.ctrlKey || e.altKey || T.recentreKeys === false)) return;
+    const st = core.owner;
+    if (!st || !st.active || !st.canvas) return;
+    const t = e.target;
+    if (!both && t && t !== document.body && t !== document.documentElement && t !== st.canvas &&
+        (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A|SUMMARY|OPTION)$/.test(t.tagName) || (t.getAttribute && /^(button|link|textbox|menuitem|tab|checkbox|option)$/.test(t.getAttribute('role') || '')))) return;
+    const r = st.canvas.getBoundingClientRect();
+    const over = ptr && ptr[0] >= r.left && ptr[0] <= r.right && ptr[1] >= r.top && ptr[1] <= r.bottom;
+    const [x, y] = over ? ptr : [r.left + r.width / 2, r.top + r.height / 2];
+    e.preventDefault(); e.stopImmediatePropagation();
+    ctl.focusAt(x, y);
+    hud(true);
   }, true);
 
   window.__dxrAuto3D = {
@@ -2239,6 +2411,7 @@ function dxrThree(core) {
       const l = lookAts.get(cam);
       return l ? { x: l.x, y: l.y, z: l.z, via: 'camera.lookAt' } : null;
     },
+    pick: (st, nx, ny) => pickPoint(st.lastScene, st.mainCam, nx, ny),
     walkControls(st) {
       const cam = st.mainCam;
       if (!cam) return null;
@@ -2474,6 +2647,7 @@ function dxrThree(core) {
         return st.call('renderAsync', scene, camera);
       });
     }
+    W('setTransparentSort', (fn) => { st.pageTSort = fn || null; return st.call('setTransparentSort', fn); });
     W('dispose', (...a) => {
       if (st.active || st.pending || st.armed) core.stand(st, 'the page disposed the renderer');
       return st.call('dispose', ...a);
@@ -2562,6 +2736,23 @@ function dxrThree(core) {
     const x1 = Math.min(R.eyeW, (cx + cw) * sx), y1 = Math.min(R.eyeH, (cy + ch) * sy);
     st.call('setScissor', ox + x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
     st.call('setScissorTest', true); // confines three's autoClear to this eye's half
+    eyeFrameBuffer(st, i);
+  }
+  function eyeFrameBuffer(st, i) {
+    if (!st.common || core.T.gpuEyeFb === false) return;
+    const r = st.r;
+    if (!(r._quadCache instanceof Map)) return;
+    try {
+      const fbt = st.eyeFbt || (st.eyeFbt = [undefined, undefined]);
+      if (r._frameBufferTargets instanceof Map) {
+        const key = r._outputRenderTarget || r._canvasTarget;
+        if (!key) return;
+        const cur = r._frameBufferTargets.get(key), j = st.eyeFbAt === undefined ? i : st.eyeFbAt;
+        fbt[j] = cur; // whatever three made (or resized) for the last eye drawn
+        if (fbt[i]) r._frameBufferTargets.set(key, fbt[i]); else r._frameBufferTargets.delete(key); // three makes one on first use
+      } else return;
+      st.eyeFbAt = i;
+    } catch (e) { /* private API moved: one shared target, as before */ }
   }
   function forEyes(st, fn) {
     try { for (let i = 0; i < 2; i++) { setEyeViewport(st, i); fn(i); } }
@@ -2672,6 +2863,8 @@ function dxrThree(core) {
     const cp = clearPathFor(st);
     const sm = st.r.shadowMap, smAuto = sm ? sm.autoUpdate : undefined;
     const fi = frameInfo(st);
+    const ts = centreSort(st, camera);
+    if (ts) st.call('setTransparentSort', ts);
     let fr = null;
     st.inEye = true;
     try {
@@ -2696,6 +2889,7 @@ function dxrThree(core) {
       eyeEnd(st);
       endFrame(fi, fr);
       if (sm) sm.autoUpdate = smAuto;
+      if (ts) st.call('setTransparentSort', st.pageTSort || null);
       st.call('setScissorTest', false);
     }
     if (fm) { // eye 1's own count (WebGLRenderer, autoReset), or both eyes' (accumulating): one measure per frame
@@ -2704,6 +2898,27 @@ function dxrThree(core) {
     }
     st.stats.stereo++;
     core.drew(st);
+  }
+  function centreSort(st, camera) {
+    if (core.T.centreSort === false || st.pageTSort || typeof st.r.setTransparentSort !== 'function') return null;
+    const m = camera.matrixWorld.elements, l = Math.hypot(m[8], m[9], m[10]) || 1;
+    const ax = m[8] / l, ay = m[9] / l, az = m[10] / l, cx = m[12], cy = m[13], cz = m[14];
+    const memo = new Map();
+    const depth = (o) => {
+      if (!o || !o.matrixWorld) return 0;
+      let d = memo.get(o);
+      if (d === undefined) {
+        const e = o.matrixWorld.elements, g = o.geometry, bs = g && g.boundingSphere;
+        let x = e[12], y = e[13], z = e[14];
+        if (bs && bs.center) { const c = bs.center; x = xfX(e, c.x, c.y, c.z); y = xfY(e, c.x, c.y, c.z); z = xfZ(e, c.x, c.y, c.z); }
+        d = -((x - cx) * ax + (y - cy) * ay + (z - cz) * az);
+        memo.set(o, d);
+      }
+      return d;
+    };
+    return (a, b) => (a.groupOrder !== b.groupOrder ? a.groupOrder - b.groupOrder
+      : a.renderOrder !== b.renderOrder ? a.renderOrder - b.renderOrder
+        : (depth(b.object) - depth(a.object)) || (a.id - b.id));
   }
   function renderFlat(st, scene, camera) {
     hookSpark(st, scene);
@@ -3114,8 +3329,94 @@ function dxrThree(core) {
       }
       if (!bs || !(bs.radius >= 0) || !isFinite(bs.radius)) return;
       const m = o.matrixWorld.elements, c = bs.center;
-      more = cb(xfX(m, c.x, c.y, c.z), xfY(m, c.x, c.y, c.z), xfZ(m, c.x, c.y, c.z), bs.radius * maxScale(m)) !== false;
+      let box;
+      if (g && !o.isSkinnedMesh && !o.isInstancedMesh) {
+        if (!g.boundingBox && typeof g.computeBoundingBox === 'function') { try { g.computeBoundingBox(); } catch (e) { /* ignore */ } }
+        const bb = g.boundingBox;
+        if (bb && isFinite(bb.min.x) && isFinite(bb.max.x)) box = { m, min: [bb.min.x, bb.min.y, bb.min.z], max: [bb.max.x, bb.max.y, bb.max.z] };
+      }
+      more = cb(xfX(m, c.x, c.y, c.z), xfY(m, c.x, c.y, c.z), xfZ(m, c.x, c.y, c.z), bs.radius * maxScale(m), undefined, false, box) !== false;
     });
+  }
+  const PICK_TRIS = 4e6; // beyond this many triangles in total, the rest are taken by their bounds
+  function pickPoint(scene, cam, nx, ny) {
+    if (!scene || !cam || !cam.projectionMatrixInverse || !cam.matrixWorld) return null;
+    const pi = cam.projectionMatrixInverse.elements, mw = cam.matrixWorld.elements;
+    const un = (z) => { // NDC -> world (any clip convention: z 0.25 and 0.75 lie inside both)
+      const x = nx, y = ny, w = pi[3] * x + pi[7] * y + pi[11] * z + pi[15];
+      const vx = (pi[0] * x + pi[4] * y + pi[8] * z + pi[12]) / w, vy = (pi[1] * x + pi[5] * y + pi[9] * z + pi[13]) / w, vz = (pi[2] * x + pi[6] * y + pi[10] * z + pi[14]) / w;
+      return [xfX(mw, vx, vy, vz), xfY(mw, vx, vy, vz), xfZ(mw, vx, vy, vz)];
+    };
+    const a = un(0.25), b = un(0.75), cp = [mw[12], mw[13], mw[14]];
+    let o, d;
+    if (cam.isOrthographicCamera) {
+      const fl = Math.hypot(mw[8], mw[9], mw[10]) || 1, f = [-mw[8] / fl, -mw[9] / fl, -mw[10] / fl];
+      const k = (a[0] - cp[0]) * f[0] + (a[1] - cp[1]) * f[1] + (a[2] - cp[2]) * f[2];
+      o = [a[0] - f[0] * k, a[1] - f[1] * k, a[2] - f[2] * k]; d = f;
+    } else {
+      o = cp; d = [b[0] - cp[0], b[1] - cp[1], b[2] - cp[2]];
+    }
+    const dl = Math.hypot(d[0], d[1], d[2]);
+    if (!(dl > 0)) return null;
+    d = [d[0] / dl, d[1] / dl, d[2] / dl];
+    const near = cam.near > 0 ? cam.near : 0;
+    const sphere = (cx, cy, cz, r) => {
+      const lx = cx - o[0], ly = cy - o[1], lz = cz - o[2], tc = lx * d[0] + ly * d[1] + lz * d[2];
+      const d2 = lx * lx + ly * ly + lz * lz - tc * tc;
+      if (d2 > r * r) return -1;
+      const th = Math.sqrt(r * r - d2), t0 = tc - th, t1 = tc + th;
+      return t1 < near ? -1 : Math.max(t0, near);
+    };
+    let best = Infinity, tris = 0, bound = Infinity, boundP = null;
+    const boundHit = (cx, cy, cz, r) => {
+      if (Math.hypot(cx - o[0], cy - o[1], cz - o[2]) <= r) return; // a sky dome or room around the camera is no object
+      const t = sphere(cx, cy, cz, r);
+      if (t >= 0 && t < bound) {
+        const tc = Math.max(near, (cx - o[0]) * d[0] + (cy - o[1]) * d[1] + (cz - o[2]) * d[2]);
+        bound = t; boundP = [o[0] + d[0] * tc, o[1] + d[1] * tc, o[2] + d[2] * tc];
+      }
+    };
+    scene.traverseVisible((ob) => {
+      if (cam.layers && ob.layers && typeof cam.layers.test === 'function' && !cam.layers.test(ob.layers)) return;
+      if (isSparkRenderer(ob)) return;
+      const g = ob.geometry, pos = g && g.attributes && g.attributes.position;
+      if (isSplatMesh(ob) || !ob.isMesh || ob.isInstancedMesh || !pos) return;
+      if (!g.boundingSphere && typeof g.computeBoundingSphere === 'function') { try { g.computeBoundingSphere(); } catch (e) { /* ignore */ } }
+      const bs = g.boundingSphere, m = ob.matrixWorld.elements;
+      if (!bs || !isFinite(bs.radius)) return;
+      const t0 = sphere(xfX(m, bs.center.x, bs.center.y, bs.center.z), xfY(m, bs.center.x, bs.center.y, bs.center.z), xfZ(m, bs.center.x, bs.center.y, bs.center.z), bs.radius * maxScale(m));
+      if (t0 < 0 || t0 >= best) return;
+      const idx = g.index, n = idx ? idx.count : pos.count;
+      const start = Math.max(0, (g.drawRange && g.drawRange.start) || 0), end = Math.min(n, start + ((g.drawRange && isFinite(g.drawRange.count)) ? g.drawRange.count : n));
+      if (tris + (end - start) / 3 > PICK_TRIS) { boundHit(xfX(m, bs.center.x, bs.center.y, bs.center.z), xfY(m, bs.center.x, bs.center.y, bs.center.z), xfZ(m, bs.center.x, bs.center.y, bs.center.z), bs.radius * maxScale(m)); return; }
+      tris += (end - start) / 3;
+      const inv = core.invert4(m);
+      const lo = [xfX(inv, o[0], o[1], o[2]), xfY(inv, o[0], o[1], o[2]), xfZ(inv, o[0], o[1], o[2])];
+      const ld = [inv[0] * d[0] + inv[4] * d[1] + inv[8] * d[2], inv[1] * d[0] + inv[5] * d[1] + inv[9] * d[2], inv[2] * d[0] + inv[6] * d[1] + inv[10] * d[2]];
+      const raw = pos.array && !pos.isInterleavedBufferAttribute && pos.itemSize === 3 && !pos.normalized ? pos.array : null;
+      const P = raw ? (i, k) => raw[i * 3 + k] : (i, k) => (k === 0 ? pos.getX(i) : k === 1 ? pos.getY(i) : pos.getZ(i));
+      const I = idx ? (idx.array ? (j) => idx.array[j] : (j) => idx.getX(j)) : (j) => j;
+      for (let j = start; j + 2 < end; j += 3) {
+        const i0 = I(j), i1 = I(j + 1), i2 = I(j + 2);
+        const ax = P(i0, 0), ay = P(i0, 1), az = P(i0, 2);
+        const e1x = P(i1, 0) - ax, e1y = P(i1, 1) - ay, e1z = P(i1, 2) - az;
+        const e2x = P(i2, 0) - ax, e2y = P(i2, 1) - ay, e2z = P(i2, 2) - az;
+        const px = ld[1] * e2z - ld[2] * e2y, py = ld[2] * e2x - ld[0] * e2z, pz = ld[0] * e2y - ld[1] * e2x;
+        const det = e1x * px + e1y * py + e1z * pz;
+        if (Math.abs(det) < 1e-12) continue;
+        const inv_ = 1 / det, tx = lo[0] - ax, ty = lo[1] - ay, tz = lo[2] - az;
+        const u = (tx * px + ty * py + tz * pz) * inv_;
+        if (u < 0 || u > 1) continue;
+        const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+        const v = (ld[0] * qx + ld[1] * qy + ld[2] * qz) * inv_;
+        if (v < 0 || u + v > 1) continue;
+        const t = (e2x * qx + e2y * qy + e2z * qz) * inv_;
+        if (t >= near && t < best) best = t;
+      }
+    });
+    if (best < Infinity) return { x: o[0] + d[0] * best, y: o[1] + d[1] * best, z: o[2] + d[2] * best };
+    forEachBounds(scene, cam, (x, y, z, r) => { boundHit(x, y, z, r); });
+    return boundP ? { x: boundP[0], y: boundP[1], z: boundP[2] } : null;
   }
   const xfX = (m, x, y, z) => m[0] * x + m[4] * y + m[8] * z + m[12];
   const xfY = (m, x, y, z) => m[1] * x + m[5] * y + m[9] * z + m[13];

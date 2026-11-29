@@ -33,11 +33,17 @@ const sun = new THREE.DirectionalLight(0xffffff, 2);
 sun.position.set(3, 6, 4);
 scene.add(sun);
 const mk = (geo, color, x, y, z) => { const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, roughness: 0.4 })); m.position.set(x, y, z); scene.add(m); return m; };
+// ?single=1: ONE big mesh instead (a sphere r 4.5 about (0, 1, 0)), bigger than half the target distance:
+// the subject alone, like lepoly's lion scan (cases/comfort.mjs: the fit must not drop it as a floor).
+const single = new URLSearchParams(location.search).has('single');
+if (single) mk(new THREE.SphereGeometry(4.5, 48, 24), 0xc8b89a, 0, 1, 0);
+else {
 mk(new THREE.TorusKnotGeometry(0.55, 0.18, 96, 12), 0xff7a2f, 0, 1, 0);
 const box = new THREE.BoxGeometry(0.6, 0.6, 0.6);
 mk(box, 0x2fb4ff, 1.8, 1, 0); mk(box, 0x2fb4ff, -1.8, 1, 0);
 const ball = new THREE.SphereGeometry(0.35, 32, 16);
 mk(ball, 0x9dff4a, 0, 1, 1.8); mk(ball, 0x9dff4a, 0, 1, -1.8);
+}
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.target.set(0, 1, 3);
 controls.update(); // camera.lookAt(target): the camera now looks at (0, 1, 3)

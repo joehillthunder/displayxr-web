@@ -160,7 +160,7 @@ async function runCase(browser, base, c) {
   // rig 'camera' unless the case brings its own (cases/autorig.mjs) or a stored site (seed): the cases
   // were written for the camera rig, and since v0.7.13 a dev host with no rig gets the automatic one.
   const rigDefault = c.seed || (c.cfg && 'rig' in c.cfg) ? {} : { rig: 'camera' };
-  await page.evaluateOnNewDocument(`window.__dxrAuto3DTestCfg = ${JSON.stringify({ guardFps: HARNESS_GUARD_FPS, ...rigDefault, ...(c.cfg || {}) })}; window.__fakeXROpts = ${JSON.stringify(c.fake || {})};${c.commits ? ' window.__fakeXRTrackCommits = true;' : ''}`);
+  await page.evaluateOnNewDocument(`window.__dxrAuto3DTestCfg = ${JSON.stringify({ guardFps: HARNESS_GUARD_FPS, comfortFit: false, autoGlass: false, ...rigDefault, ...(c.cfg || {}) })}; window.__fakeXROpts = ${JSON.stringify(c.fake || {})};${c.commits ? ' window.__fakeXRTrackCommits = true;' : ''}`);
   if (c.seed) await page.evaluateOnNewDocument(`if (!sessionStorage.getItem('dxrSeeded')) { sessionStorage.setItem('dxrSeeded', '1'); localStorage.setItem('dxrAuto3D', ${JSON.stringify(JSON.stringify(c.seed))}); }`);
   await page.evaluateOnNewDocument(FAKE);
   for (const s of c.shim) await page.evaluateOnNewDocument(s);

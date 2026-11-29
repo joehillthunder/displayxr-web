@@ -78,6 +78,8 @@ function dxrCore(cfg, cap, S) {
     // OPEN is not only splats (v0.7.12): a camera that WALKS (pointer lock, first-person / fly controls, or
     // free translation with turns about the camera itself) or one SURROUNDED by geometry latches it too.
     openWalk: true,       // the walk signal (walkTick); false: off (A/B)
+    recentreKeys: true,   // dev HUD: Enter / Space recentre on the object under the cursor while 3D is live (Ctrl+Alt+Enter / Space always)
+    walkSettleMs: 3000,   // the motion classifier starts this long after the scale is set (a page's intro camera move to frame its model is not a walk; lepoly, 2026-11-28)
     walkEveryFrames: 6,   // the motion classifier samples the page camera this often (session frames)
     walkTravel: 0.5,      // ... walks when its translation NOT explained by a pivot reaches this × the scene's scale (min(convergence, the bounded items' extent)) ...
     walkTurnDeg: 20,      // ... AND it has turned at least this much about a point near itself (|pivot| < walkPivotFrac × that scale): orbits, dollies, pans and turntables never do
@@ -91,6 +93,16 @@ function dxrCore(cfg, cap, S) {
     eyeAnchor: true,      // false: the runtime's views as they come (≤ 0.7.11), harness A/B
     eyeLeanMax: 0.5,
     nominalFallback: [0, 0.1, 0.6], // the nominal viewer (m, display space) when XRDisplayInfo has none: the runtime's on Leia SR + sim_display      // the scaled head deviation never exceeds this × the nearest surface in view (estimator / target scale only): leaning in cannot enter the model
+    // COMFORT FIT (v0.7.15): the subject's on-screen parallax, measured through the real eye views, is
+    // held inside the panel's comfort budget at the default depth (the depth keys scale from there).
+    // Fractions of the PANEL's width (Leia SR 34.4 cm, calibrated seated 2026-10-23): crossed (in front
+    // of the glass) and uncrossed (behind). The fixed defaults alone (0.5 / 1.0) were too strong on a
+    // car framed close (lepoly.com, seated 2026-11-27).
+    comfortFit: true,
+    budgetFront: 0.0014,
+    budgetBack: 0.0042,
+    fitMin: 0.02,
+    autoGlass: true,     // the comfort fit moves the glass into the subject at the budget split (lepoly: an orbit target behind the car); false = the glass stays on the target (A/B)
     displayPivot: true, // display rig: the page's rotations pivot about the virtual display's centre (pivotOffset); false = the portal rides the page camera (0.5.4), harness A/B only
     convRoomPercentile: 0.7, // 'percentile' mode: converge at this percentile of the apparent-size-weighted in-view depths (0.5 = the median; see estimateSubjectDistance). 'fixed' mode reads it only for the scale-sanity note
     noViewsMs: 4000,    // no 2-view frame this long after the layer -> back to 2D, retry later
@@ -111,6 +123,8 @@ function dxrCore(cfg, cap, S) {
     gpuDepthRange: true, // TEST ONLY (A/B): false hands a WebGPU engine the runtime's GL-clip projection as is (no surface.toClip)
     gpuVerified: null,   // TEST ONLY: overrides three-adapter's GPU_VERIFIED (case three-webgpu-newer: a revision above it still converts, with the note)
     gpuClearFix: true,   // TEST ONLY (A/B): false draws three's WebGPURenderer eye pair on its direct (no frame-buffer target) path without the eye-1 clear fix (three-adapter eyeBegin)
+    gpuEyeFb: true,      // WebGPURenderer: a frame-buffer target per eye (three-adapter eyeFrameBuffer); false shares three's one (A/B)
+    centreSort: true,    // three.js: transparent objects sorted once from the page camera for both eyes (three-adapter centreSort); false sorts per eye (A/B)
     pcFootprint: true,  // TEST ONLY (A/B): false leaves the PlayCanvas gsplat footprint shaders (GLSL and WGSL) unpatched
     pcPostEffects: true, // TEST ONLY (A/B): false keeps a PlayCanvas camera with legacy post effects (camera.postEffects) 2D; 'unsplit' converts it with ONE chain over the pair (v0.7.9 runs the chain per eye)
     bindAfterCommit: true, // TEST ONLY (A/B): false creates the layer in the flip task, as v0.7.9 did (one stretched frame at go-live on the panel, #339)
@@ -486,7 +500,9 @@ function dxrCore(cfg, cap, S) {
     const dr = depthRangeFor(st);
     st.near = dr.near; st.far = dr.far;
     try { st.session.updateRenderState({ depthNear: dr.near, depthFar: dr.far }); } catch (e) { /* ignore */ }
-    st.rigScale = null; st.rigScaleWait = null; st.rigDecided = false; // a new activation decides the rig's scale again (setScaleOnce)
+    st.rigScale = null; st.rigScaleWait = null; st.rigDecided = false; st.walkFrom = 0; st.walk = null; // a new activation decides the rig's scale again (setScaleOnce)
+    st.pick = null; st.pickPrev = null; st.pivAt = null; // a picked focus (focusAt) lasts one activation
+    st.fit = 1; st.fitLogged = 0; st.glassK = 1; st.glassLogged = 0; // the comfort fit (comfortTick) is measured again
     estimateConvergence(st, true);
     st.piv = null; // the display rig's pivot re-anchors on the page camera's axis (pivotOffset)
     buildRig(st, ad.rigFov(st));
@@ -768,6 +784,7 @@ function dxrCore(cfg, cap, S) {
       // samples, setScaleOnce: a slow page would otherwise wait seconds per sample).
       if (!estimateConvergence(st, false, true) && st.stats.xrFrames % (st.rigScale ? 30 : 10) === 0) estimateConvergence(st, false);
       if (!st.openLatched && st.stats.xrFrames % Math.max(1, T.walkEveryFrames | 0) === 0) walkTick(st);
+      if (st.haveViews) { try { comfortTick(st, ad.sampler(st)); } catch (e) { warnOnce('fit', 'comfort fit failed', e); } }
       tickRamp(st, t);
       // Pushed every frame and before any draw: a rig drives the NEXT locate.
       if (HAS_RIG && st.layer) { try { st.layer.setViewRig(buildRig(st, ad.rigFov(st))); } catch (e) { warnOnce('rig', 'setViewRig failed', e); } }
@@ -906,7 +923,7 @@ function dxrCore(cfg, cap, S) {
       r.position.x = r.position.y = 0; r.position.z = -ds;
       r.orientation.x = r.orientation.y = r.orientation.z = 0; r.orientation.w = 1;
       r.virtualDisplayHeight = 2 * ds * Math.tan(verticalFov / 2);
-      const dep = depthOf('display');
+      const dep = depthOf('display') * fitOf(st);
       r.ipdFactor = dep * k;
       r.parallaxFactor = dep * k;
       r.perspectiveFactor = 1;
@@ -942,13 +959,117 @@ function dxrCore(cfg, cap, S) {
     // (diopters, above) keeps following the estimate / target, m2v does not, so the eyes never move
     // relative to the page camera when the estimate does.
     rig.metersToVirtual = (depthOf('camera') * ds) / 0.5;
-    rig.ipdFactor = k;
-    rig.parallaxFactor = k;
+    rig.ipdFactor = k * fitOf(st);
+    rig.parallaxFactor = k * fitOf(st);
     st.rig = rig;
     return rig;
   }
+  const fitOf = (st) => (T.comfortFit !== false && st.fit > 0 && !(st.rigScale && st.rigScale.open) ? st.fit : 1);
+  // COMFORT FIT: every 15 frames, the subject's depth span along the view axis (its bounds in view:
+  // not what encloses the camera, not anything larger than the subject's own distance, a floor) is
+  // projected through both eyes as they are this frame. Parallax is linear in the eye separation, so
+  // it is divided by what is applied now (ramp, fit, the user's depth / its default) to get the
+  // parallax at the default depth with no fit; the fit is the largest factor <= 1 that keeps that inside
+  // the budget, front and back. Lowered quickly, raised slowly. One log line when it first settles.
+  function comfortTick(st, s) {
+    if (T.comfortFit === false || !st.haveViews || !st.rigScale || st.rigScale.open || st.stats.xrFrames % 15) return;
+    const k = rampK(st);
+    if (!(k > 0.2) || !s || !s.forEachBounds) return;
+    const cw = s.cameraPose, vm = s.viewMatrix || invert4(cw);
+    const tanV = s.tanHalfFov !== undefined ? s.tanHalfFov : Math.tan(s.verticalFov / 2), tanH = tanV * (s.aspect || 1);
+    const dref = rigMode() === 'display' ? scaleDistance(st) : rigDistance(st);
+    let zn = Infinity, zf = -Infinity, nb = 0;
+    // Bounds over half the target distance are a floor / backdrop / sky, unless nothing else is in view:
+    // then the big one is the subject (lepoly's lion scan: one mesh, r > 0.5x the target, 2026-11-28).
+    for (const big of [0.5 * dref, Infinity]) {
+    if (nb) break;
+    s.forEachBounds((x, y, z, r, among, isSplat, box) => {
+      const vx = vm[0] * x + vm[4] * y + vm[8] * z + vm[12], vy = vm[1] * x + vm[5] * y + vm[9] * z + vm[13];
+      const vz = -(vm[2] * x + vm[6] * y + vm[10] * z + vm[14]);
+      if (!(r >= 0) || Math.hypot(vx, vy, vz) <= r || r > big) return; // encloses the camera, or a floor / backdrop / sky (lepoly: a ground disc r 5.3 around a car, glass at 7.8)
+      if (vz + r <= s.near || Math.abs(vx) > tanH * vz + r || Math.abs(vy) > tanV * vz + r) return; // out of view
+      let z0 = vz - r, z1 = vz + r;
+      if (box) { // the box's 8 corners in view depth: the sphere overstates a long object seen side-on
+        const m = box.m, A = box.min, B = box.max;
+        let lo = Infinity, hi = -Infinity;
+        for (let c = 0; c < 8; c++) {
+          const px = c & 1 ? B[0] : A[0], py = c & 2 ? B[1] : A[1], pz = c & 4 ? B[2] : A[2];
+          const wx = m[0] * px + m[4] * py + m[8] * pz + m[12], wy = m[1] * px + m[5] * py + m[9] * pz + m[13], wz = m[2] * px + m[6] * py + m[10] * pz + m[14];
+          const d = -(vm[2] * wx + vm[6] * wy + vm[10] * wz + vm[14]);
+          if (d < lo) lo = d; if (d > hi) hi = d;
+        }
+        if (hi >= lo && isFinite(lo)) { z0 = Math.max(z0, lo); z1 = Math.min(z1, hi); }
+      }
+      if (Math.max(z0, s.near) < zn) zn = Math.max(z0, s.near);
+      if (z1 > zf) zf = z1;
+      nb++;
+    });
+    }
+    if (!(zf > zn)) return;
+    // Place the glass so the subject spends the front and behind budgets in proportion (parallax goes as
+    // 1 - g/z): g = (1/bf + 1/bb) / (1/(zn·bf) + 1/(zf·bb)). An orbit target behind most of the subject
+    // (lepoly: the car 2.8 to 8.3, target 7.8) put the whole car in front of the glass, 2.8x over the
+    // front budget at the lowest depth: crosstalk on its windows.
+    if (T.autoGlass !== false && !st.pick && !(st.rigScale && st.rigScale.open)) {
+      const BF = T.budgetFront, BB = T.budgetBack, [lo, hi] = convRange(s);
+      const g = clamp((1 / BF + 1 / BB) / (1 / (zn * BF) + 1 / (zf * BB)), lo, hi);
+      if (Math.abs(g - dref) > 0.05 * dref) {
+        const K = clamp((st.glassK > 0 ? st.glassK : 1) * g / dref, 0.1, 2);
+        st.glassK += (K - st.glassK) * 0.5; st.piv = null;
+        return; // measured again at the new glass
+      }
+      if (Math.abs(st.glassK - (st.glassLogged || 1)) > 0.05) {
+        st.glassLogged = st.glassK;
+        info(`glass placed for the comfort budget: ${g.toPrecision(3)} units (subject ${zn.toPrecision(3)} to ${zf.toPrecision(3)}; x${st.glassK.toFixed(2)} of the target)`);
+      }
+    }
+    // Nobody tracked: the runtime gives two identical eyes (#2384), which measure no parallax at all;
+    // the fit waits for a viewer (the glass above needs no eyes: lepoly's lion, placed while untracked).
+    const A = st.V[0].pose, B = st.V[1].pose;
+    if (Math.hypot(A[12] - B[12], A[13] - B[13], A[14] - B[14]) < 1e-9) return;
+    const pf = Math.max(0, -parallaxAt(st, cw, zn)), pb = Math.max(0, parallaxAt(st, cw, zf));
+    const u = (depthOf() / DEFAULT_DEPTH[rigMode()]) * k * fitOf(st);
+    if (!(u > 0)) return;
+    // Budgets are fractions of the panel; parallax here is a fraction of the canvas.
+    let cr = 1;
+    try { cr = clamp(st.canvas.getBoundingClientRect().width / (window.screen.width || 1), 0.05, 1); } catch (e) { /* ignore */ }
+    const bf = T.budgetFront / cr, bb = T.budgetBack / cr;
+    const pf0 = pf / u, pb0 = pb / u; // at the default depth, unfitted, ramp done
+    const want = clamp(Math.min(1, pf0 > 0 ? bf / pf0 : 1, pb0 > 0 ? bb / pb0 : 1), +T.fitMin || 0.02, 1);
+    const prev = st.fit > 0 ? st.fit : 1;
+    st.fit = prev + (want - prev) * (want < prev ? 0.6 : 0.15);
+    st.fitSpan = [zn, zf];
+    // Logged when it settles at a new value (> 10 % from the last line), at most every 2 s.
+    if (Math.abs(want - prev) < 0.02 * prev && Math.abs(st.fit - (st.fitLogged || 0)) > 0.1 * st.fit && now() - (st.fitLogAt || 0) > 2000) {
+      st.fitLogged = st.fit; st.fitLogAt = now();
+      info(`depth fitted to the comfort budget: x${st.fit.toFixed(2)} of the default (subject ${zn.toPrecision(3)} to ${zf.toPrecision(3)} units, glass ${dref.toPrecision(3)})`);
+    }
+  }
+  // The parallax (right minus left, a fraction of the eye image's width) of the point at view depth z on
+  // the page camera's axis, through the eyes as composed this frame (eyePose; the display rig's pivot).
+  function parallaxAt(st, cw, z) {
+    const fl = Math.hypot(cw[8], cw[9], cw[10]) || 1;
+    const X = [cw[12] - (cw[8] / fl) * z, cw[13] - (cw[9] / fl) * z, cw[14] - (cw[10] / fl) * z];
+    const nx = [0, 0];
+    for (let i = 0; i < 2; i++) {
+      const e = eyePose(st, i, cw), E = mul4(cw, e), V = invert4(E), P = st.V[i].proj;
+      const vx = V[0] * X[0] + V[4] * X[1] + V[8] * X[2] + V[12], vy = V[1] * X[0] + V[5] * X[1] + V[9] * X[2] + V[13];
+      const vz = V[2] * X[0] + V[6] * X[1] + V[10] * X[2] + V[14], vw = V[3] * X[0] + V[7] * X[1] + V[11] * X[2] + V[15];
+      const cx = P[0] * vx + P[4] * vy + P[8] * vz + P[12] * vw, cwv = P[3] * vx + P[7] * vy + P[11] * vz + P[15] * vw;
+      nx[i] = cwv ? cx / cwv : 0;
+    }
+    return (nx[1] - nx[0]) / 2;
+  }
+  function mul4(a, b) {
+    const o = new Float64Array(16);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+    return o;
+  }
   // The camera rig's convergence plane (live: it follows the estimate / target).
-  const rigDistance = (st) => Math.max(1e-6, (st.conv.d || 1) * site.convScale);
+  const rigDistance = (st) => Math.max(1e-6, (st.conv.d || 1) * site.convScale * glassK(st));
+  // The comfort glass (comfortTick): the glass moved off the page's target, as a ratio of it, so it follows
+  // a zoom. Ignored for a picked focus (the user's choice) and an open scene (real scale).
+  const glassK = (st) => (T.autoGlass !== false && st && !st.pick && st.glassK > 0 && !(st.rigScale && st.rigScale.open) ? st.glassK : 1);
   // The SCALE distance (v0.7.11, David: "if we ever use m2v it cannot change, the scale is set once and
   // we'd better get it right"): the distance the rig's scale was decided at (setScaleOnce), times the
   // user's Focus. It sets the camera rig's metersToVirtual (∝ it) and the whole display rig (its portal
@@ -956,7 +1077,7 @@ function dxrCore(cfg, cap, S) {
   // depth keys / reset, or a new activation, change the scale. The eyes then never sit farther from the
   // page camera than the viewer's head offset × that m2v. Before (≤ 0.7.9) m2v followed every estimate:
   // on arrival.space the estimator's m2v put the eyes ~5.6 units above the page camera (#319).
-  const scaleDistance = (st) => Math.max(1e-6, ((st.rigScale && st.rigScale.d) || st.conv.d || 1) * site.convScale);
+  const scaleDistance = (st) => Math.max(1e-6, ((st.rigScale && st.rigScale.d) || st.conv.d || 1) * site.convScale * glassK(st));
   // Decides the scale once per activation (st.rigScale = { d, basis, m2v? }), from estimateConvergence:
   //   - an open scene: real scale (m2v 1), at once; it also replaces an earlier estimator decision (once:
   //     open latches), logged;
@@ -1093,7 +1214,8 @@ function dxrCore(cfg, cap, S) {
     const fl = Math.hypot(m[8], m[9], m[10]) || 1;
     const f = [-m[8] / fl, -m[9] / fl, -m[10] / fl];
     let c = null;
-    if (P) {
+    if (st.pivAt) { c = st.pivAt; st.pivAt = null; } // a picked focus (focusAt): the portal centres on it
+    else if (P) {
       const dp = [p[0] - P.p[0], p[1] - P.p[1], p[2] - P.p[2]];
       const u = [f[0] - P.f[0], f[1] - P.f[1], f[2] - P.f[2]];
       const uu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
@@ -1160,6 +1282,9 @@ function dxrCore(cfg, cap, S) {
   function walkSignal(st) {
     const c = walkHint(st);
     if (c) return c;
+    if (!st.rigScale || st.rigScale.open) { st.walk = null; return null; }
+    if (!st.walkFrom) st.walkFrom = now();
+    if (now() - st.walkFrom < (+T.walkSettleMs || 0)) { st.walk = null; return null; }
     let s = null;
     try { s = st.ad.sampler(st); } catch (e) { s = null; }
     if (!s || !s.cameraPose) return null;
@@ -1288,14 +1413,16 @@ function dxrCore(cfg, cap, S) {
   // 30 frames as the viewer walked: the depth kept changing on the panel. The page's explicit target
   // still wins over the latch, as over the open rule. (The 0.7.x rule 'a subject appearing in an open
   // scene takes over again' is gone with it.)
-  // Where a convergence may sit: inside the page camera's depth range (2 x near .. 0.9 x far). A page
+  // Where a convergence may sit: inside the page camera's depth range (1.1 x near .. 0.9 x far; 2 x near
+  // until v0.7.14, which put the glass BEHIND a subject on pages that fit near to its bounds: lepoly.com,
+  // near 4.45, the car's centre 7.8, glass 8.9, the car's front half out of the screen, seated 2026-11-27). A page
   // that fits near / far to its content's bounds has no usable range until the content exists:
   // lepoly.com's camera reports far = -Infinity while its model streams in, which made every clamp
   // -Infinity, and that became the convergence and then the frozen scale (m2v 1e-6: a flat rig for
   // the whole activation). An unusable side (not finite, not positive, far <= near) bounds nothing.
   function convRange(s) {
     const n = s.near > 0 && isFinite(s.near) ? s.near : 0, f = s.far > n && isFinite(s.far) ? s.far : Infinity;
-    const lo = n * 2, hi = f * 0.9;
+    const lo = n * 1.1, hi = f * 0.9;
     return hi > lo ? [lo, hi] : [0, Infinity];
   }
   // Returns false when there was nothing to go on (targetOnly: no usable target).
@@ -1360,6 +1487,11 @@ function dxrCore(cfg, cap, S) {
   // not looking at it (conservative: a lookAt the camera has since moved away from is stale). A
   // camera that looked at the point has it on its axis; allow a quarter of the half-FOV of drift.
   function targetDepth(st, s) {
+    if (st.pick) {
+      // A picked focus (focusAt): the user's own choice, so no on-axis test (it may sit anywhere in view).
+      const z = viewDepth(s, st.pick), [lo, hi] = convRange(s);
+      if (z > lo && z < hi) { st.conv.via = 'picked'; return z; }
+    }
     let t = null;
     try { t = st.ad.target ? st.ad.target(st) : null; } catch (e) { t = null; }
     if (!t || !isFinite(t.x) || !isFinite(t.y) || !isFinite(t.z)) return 0;
@@ -1377,6 +1509,38 @@ function dxrCore(cfg, cap, S) {
     if (Math.hypot(vx, vy) / z > 0.25 * tanV) return 0;
     st.conv.via = t.via || null;
     return z;
+  }
+  // A world point's depth along the sampler camera's view axis.
+  function viewDepth(s, p) {
+    const vm = s.viewMatrix || invert4(s.cameraPose);
+    return -(vm[2] * p.x + vm[6] * p.y + vm[10] * p.z + vm[14]);
+  }
+  // Recentre (v0.7.15): put a world point the user picked (Ctrl+Alt+click, ctl.focusAt; the adapter's
+  // pick() finds it) on the glass. The scale is re-decided at its depth, so the depth budget follows the
+  // picked object; on the display rig the portal is also re-centred on it (pivotOffset: the render
+  // cameras slide sideways, the page's orientation kept), so the object sits in the middle of the
+  // window, and the page's own orbits then pivot about it. Lasts the activation; reset() or a click on
+  // nothing goes back to the automatic focus and scale.
+  function focusAt(st, p) {
+    const s = st.ad.sampler(st);
+    if (!s) return false;
+    const z = viewDepth(s, p), [lo, hi] = convRange(s);
+    if (!(z > lo && z < hi)) { info(`focus: the picked point (${z.toPrecision(3)} units) is outside ${lo.toPrecision(3)} to ${hi.toPrecision(3)}`); return false; }
+    if (!st.pick) st.pickPrev = st.rigScale;
+    st.pick = { x: p.x, y: p.y, z: p.z };
+    site.convScale = 1;
+    st.rigScale = { d: z, basis: 'picked' };
+    st.pivAt = [p.x, p.y, p.z]; st.piv = null;
+    st.conv.d = z; st.conv.src = 'target'; st.conv.via = 'picked'; st.fitLogged = 0;
+    info(`focus: the picked point is on the glass (${z.toPrecision(3)} units${rigMode() === 'display' ? ', centred in the window' : ''})`);
+    return true;
+  }
+  function clearPick(st) {
+    if (!st || !st.pick) return false;
+    st.pick = null; st.pivAt = null; st.piv = null;
+    st.rigScale = st.pickPrev || null; st.pickPrev = null;
+    info('focus: automatic again');
+    return true;
   }
   // 4x4 column-major inverse (for samplers that only give the camera pose).
   function invert4(m) {
@@ -1736,10 +1900,26 @@ function dxrCore(cfg, cap, S) {
       if (remember(opts)) save({ convScale: site.convScale });
       notify();
     },
-    // The active rig's default depth and the automatic convergence.
+    // Recentre: the object under the viewport point (clientX, clientY) goes on the glass (focusAt). A
+    // point on nothing (or an engine without pick) goes back to the automatic focus. Not remembered:
+    // a picked point belongs to this view of this page.
+    focusAt(x, y) {
+      const st = owner;
+      if (!st || !st.active || !st.canvas) return false;
+      const r = st.canvas.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0) || x < r.left || x > r.right || y < r.top || y > r.bottom) return false;
+      let p = null;
+      if (st.ad.pick) { try { p = st.ad.pick(st, ((x - r.left) / r.width) * 2 - 1, 1 - ((y - r.top) / r.height) * 2); } catch (e) { warnOnce('pick', 'pick failed', e); } }
+      if (!p) info('focus: nothing under the cursor' + (st.ad.pick ? '' : ' (no pick for this engine)'));
+      const ok = p ? focusAt(st, p) : (clearPick(st), false);
+      notify();
+      return ok;
+    },
+    // The active rig's default depth and the automatic convergence (and focus: a picked point is dropped).
     reset(opts) {
       setDepth(DEFAULT_DEPTH[rigMode()]);
       site.convScale = 1;
+      clearPick(owner);
       if (remember(opts)) save({ depths: { ...site.depths }, convScale: site.convScale });
       notify();
     },
@@ -1774,7 +1954,7 @@ function dxrCore(cfg, cap, S) {
     realSizeFor, fitEyes, virtualizeCanvas, unvirtualizeCanvas,
     buildRig, pivotOffset, eyePose, estimateSubjectDistance, estimateConvergence, invert4, fakeViews,
     makeCover, dropCover, takeOutCover, surfaces, surfaceOf, readGlEye: surfaces.readGlEye,
-    rigMode, depthOf, convSource, convText, rampK, flatNote, statusOf, setEnabled,
+    rigMode, depthOf, convSource, convText, rampK, flatNote, statusOf, setEnabled, fitOf,
   };
   const guard = dxrGuard(core);
   chip = dxrChip(ctl, S);

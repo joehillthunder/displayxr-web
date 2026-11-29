@@ -69,7 +69,7 @@ export default function cases({ P, NEW }) {
     // (b) surrounded: a mesh room, the camera standing still inside it.
     openCase('walk-room-still', 'mesh room (four wall meshes), camera still inside: surrounded -> open, latched', 'three-walk.html?scene=room&cam=still', true, 'surrounded'),
     // (a) + (b): a first-person stroll round the room (either signal may latch first; one line).
-    openCase('walk-room-fps', 'mesh room, a first-person stroll: open, latched', 'three-walk.html?scene=room&cam=walk', true, 'surrounded|walk'),
+    openCase('walk-room-fps', 'mesh room, a first-person stroll: open, latched', 'three-walk.html?scene=room&cam=walk', true, 'surrounded|walk|inside a world'),
     // (a) alone: open ground, objects only far ahead (never surrounded), the camera walks and looks about.
     openCase('walk-field', 'open ground, nothing around, the camera walks forward and looks left / right: the walk signal latches', 'three-walk.html?scene=field&cam=walk', true, 'walk: the camera moved'),
     // (a) controls: a PointerLockControls-shaped window.controls on the page camera.

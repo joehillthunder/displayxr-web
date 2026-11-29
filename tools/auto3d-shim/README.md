@@ -1060,6 +1060,12 @@ dev build only.
 | `openSceneMode` | `'fixed'` | open scenes (no target, the camera inside a world; latched, v0.7.11): `'fixed'` focus at real scale, or `'percentile'` (the 0.5.3 room rule) |
 | `scaleSamples` / `scaleSpread` / `scaleMaxWaitMs` | 3 / 0.1 / 8000 | the rig's scale is decided once per activation: from this many consistent estimates within this spread, on a quiet page, or after this long (v0.7.11) |
 | `scaleLoadMaxMs` | 45000 | v0.7.14: with no real estimate yet, on a loading page or with nothing in view, the wait before the fallback scale |
+| `comfortFit` / `autoGlass` | `true` / `true` | v0.7.15: the comfort fit's depth and its glass placement (see *Comfort fit and automatic glass*); `false` = off (A/B) |
+| `budgetFront` / `budgetBack` / `fitMin` | 0.0014 / 0.0042 / 0.02 | v0.7.15: the comfort budgets as fractions of the panel width, and the lowest fit |
+| `gpuEyeFb` | `true` | v0.7.15: three.js `WebGPURenderer` (r18x `_quadCache` builds): a frame-buffer target per eye, so a second pass in the frame (lepoly's gizmo) cannot wipe the other eye; `false` = shared (A/B) |
+| `centreSort` | `true` | v0.7.15: three.js transparents sorted once from the page camera for both eyes (both eyes draw stacked glass in the same order), unless the page sets its own sort |
+| `walkSettleMs` | 3000 | v0.7.15: the walk signal starts this long after the scale is set (a page's intro camera move framing its model is not a walk) |
+| `recentreKeys` | `true` | v0.7.15: Enter / Space recentre (dev HUD build) |
 | `openSceneConvM` | 2 | `'fixed'`: the focus distance in front of the page camera, in scene units read as metres |
 | `openSceneRealDepth` | 0.5 | `'fixed'`: the camera-rig depth that means the viewer's real IPD (`ipdFactor` 1); less scales it down linearly |
 | `convRoomPercentile` | 0.7 | `'percentile'`: the percentile of the in-view apparent-size-weighted depths; `'fixed'`: only the scale-sanity note |
@@ -1134,7 +1140,7 @@ DOM, so **DOM attributes are the contract**, both tested by presence:
 
 `Ctrl+Alt+…`: **3** turns it on or off for this site · **P** camera rig / display rig · **=** /
 **-** depth of the active rig (×1.25 / ÷1.25, 0.02 to 1) · **0** / **9** convergence farther /
-nearer · **8** reset the active rig's depth and the convergence · **D** HUD. Everything is
+nearer · **8** reset the active rig's depth and the convergence (and drop a recentre) · **D** HUD. Everything is
 remembered per origin, and **depth per rig**: camera 0.50, display 1.00 by default, and toggling
 the rig brings back that rig's own value. The HUD and `state().depth` show the active rig's depth
 (`state().depths` has both). The HUD also shows the rig, the convergence distance and its source,
@@ -1145,6 +1151,34 @@ parallax together, so less depth flattens the stereo and damps the look-around b
 On the camera rig that is `metersToVirtual` (it scales both); on the display rig it is
 `ipdFactor = parallaxFactor = depth`. When a page is left 2D for
 a structural reason (WebGPU, post effects, several cameras), the HUD shows that reason too.
+
+**Recentre (v0.7.15):** **Ctrl+Alt+click** on an object, or **Enter** / **Space** with the pointer on
+it (the view's middle when the pointer is off the canvas), puts that point on the glass for this
+view of this page (not remembered); on nothing, the automatic focus again. Plain Enter / Space only
+while 3D is live, and never while a text field, button or link has focus (they own those keys);
+Ctrl+Alt+Enter / Space always. Harness case `recentre-enter`.
+
+### Comfort fit and automatic glass (v0.7.15)
+
+Seated on the Leia panel (lepoly.com, 2026-11-28), the fixed default depths were 2.5–20x too strong
+on objects framed close, and an orbit target behind the subject put all of it in front of the glass.
+Every 15 frames, on a decided (not open-scene) scale, the core measures the subject's depth span in
+view from the adapter's bounds (`forEachBounds`; three.js passes each mesh's box, whose corners beat
+a bounding sphere on a long object seen side-on). Bounds over half the target distance are a floor,
+backdrop or sky and are left out, unless nothing else is in view (then the big one is the subject: a
+single scan). Then:
+
+- **Glass** (`autoGlass`): the convergence moves to `g = (1/bf + 1/bb) / (1/(zn·bf) + 1/(zf·bb))`,
+  where the span `zn..zf` spends the front and behind budgets in proportion; logged once it settles
+  (`glass placed for the comfort budget: …`). Needs no eyes, so it runs before anyone is tracked.
+- **Depth** (`comfortFit`): the depth is scaled down (never up, floor `fitMin`) until the nearest
+  point is within `budgetFront` (0.14 % of the panel width) in front and the farthest within
+  `budgetBack` (0.42 %) behind; logged as `depth fitted to the comfort budget: x… of the default`.
+  Needs a tracked viewer: an untracked runtime gives two identical eyes, which measure nothing.
+
+Depth hotkeys scale on top of the fit. A recentre (above) keeps the glass where the user put it.
+The harness turns both off by default (the older cases assert the fixed rig); cases `glass-orbit`,
+`glass-single-big` and `glass-off` turn them on.
 
 ### Rigs: camera by default, display on Ctrl+Alt+P
 

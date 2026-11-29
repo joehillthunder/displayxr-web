@@ -302,6 +302,8 @@ function dxrThree(core) {
       const l = lookAts.get(cam);
       return l ? { x: l.x, y: l.y, z: l.z, via: 'camera.lookAt' } : null;
     },
+    // Recentre (core.focusAt): the world point under NDC (nx, ny) in the page camera's view, or null.
+    pick: (st, nx, ny) => pickPoint(st.lastScene, st.mainCam, nx, ny),
     walkControls(st) {
       const cam = st.mainCam;
       if (!cam) return null;
@@ -579,6 +581,8 @@ function dxrThree(core) {
         return st.call('renderAsync', scene, camera);
       });
     }
+    // The page's own transparent sort, if it sets one: centreSort then stands aside.
+    W('setTransparentSort', (fn) => { st.pageTSort = fn || null; return st.call('setTransparentSort', fn); });
     W('dispose', (...a) => {
       if (st.active || st.pending || st.armed) core.stand(st, 'the page disposed the renderer');
       return st.call('dispose', ...a);
@@ -690,6 +694,34 @@ function dxrThree(core) {
     const x1 = Math.min(R.eyeW, (cx + cw) * sx), y1 = Math.min(R.eyeH, (cy + ch) * sy);
     st.call('setScissor', ox + x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
     st.call('setScissorTest', true); // confines three's autoClear to this eye's half
+    eyeFrameBuffer(st, i);
+  }
+  // WebGPURenderer, 'fb' clear path: three draws every screen render() through ONE intermediate
+  // frame-buffer target and clears it whole (loadOp 'clear' ignores the scissor). With two screen draws
+  // in a frame (lepoly.com: the scene, then an overlay pass with autoClear off), the pass order is
+  // scene L, scene R, overlay L, overlay R: scene R's clear wiped the left half, so overlay L copied an
+  // EMPTY left half to the canvas: the left eye showed only the background (one eye blank, seated:
+  // "foggy, hurts your eyes"). Each eye gets a frame-buffer target of its own, so an eye's colour and
+  // depth survive the other eye's passes. Newer three keeps them in _frameBufferTargets (keyed by the
+  // output target) with a quad per target (_quadCache); older three is left on its one shared target.
+  function eyeFrameBuffer(st, i) {
+    if (!st.common || core.T.gpuEyeFb === false) return;
+    const r = st.r;
+    // Only where three keeps an output quad per frame-buffer target (_quadCache, r18x). r180's single
+    // _quad keeps sampling the texture it was first built for (its output-node cache is per texture),
+    // so the left eye output the right eye's target: blank (harness three-webgpu).
+    if (!(r._quadCache instanceof Map)) return;
+    try {
+      const fbt = st.eyeFbt || (st.eyeFbt = [undefined, undefined]);
+      if (r._frameBufferTargets instanceof Map) {
+        const key = r._outputRenderTarget || r._canvasTarget;
+        if (!key) return;
+        const cur = r._frameBufferTargets.get(key), j = st.eyeFbAt === undefined ? i : st.eyeFbAt;
+        fbt[j] = cur; // whatever three made (or resized) for the last eye drawn
+        if (fbt[i]) r._frameBufferTargets.set(key, fbt[i]); else r._frameBufferTargets.delete(key); // three makes one on first use
+      } else return;
+      st.eyeFbAt = i;
+    } catch (e) { /* private API moved: one shared target, as before */ }
   }
   function forEyes(st, fn) {
     try { for (let i = 0; i < 2; i++) { setEyeViewport(st, i); fn(i); } }
@@ -856,6 +888,8 @@ function dxrThree(core) {
     const cp = clearPathFor(st);
     const sm = st.r.shadowMap, smAuto = sm ? sm.autoUpdate : undefined;
     const fi = frameInfo(st);
+    const ts = centreSort(st, camera);
+    if (ts) st.call('setTransparentSort', ts);
     let fr = null;
     st.inEye = true;
     try {
@@ -880,6 +914,7 @@ function dxrThree(core) {
       eyeEnd(st);
       endFrame(fi, fr);
       if (sm) sm.autoUpdate = smAuto;
+      if (ts) st.call('setTransparentSort', st.pageTSort || null);
       st.call('setScissorTest', false);
     }
     if (fm) { // eye 1's own count (WebGLRenderer, autoReset), or both eyes' (accumulating): one measure per frame
@@ -888,6 +923,32 @@ function dxrThree(core) {
     }
     st.stats.stereo++;
     core.drew(st);
+  }
+  // Transparent objects in the SAME order for both eyes: three sorts them back to front by their depth
+  // from the camera being drawn, so two panes at nearly one depth (a car's windscreen and rear window,
+  // seen through each other) could swap order between the eye cameras and blend differently in each
+  // eye. Sorted here by their depth from the page camera (the centre of the pair) instead, with three's
+  // own keys around it (groupOrder, renderOrder, far to near, id). A page sort of its own wins.
+  function centreSort(st, camera) {
+    if (core.T.centreSort === false || st.pageTSort || typeof st.r.setTransparentSort !== 'function') return null;
+    const m = camera.matrixWorld.elements, l = Math.hypot(m[8], m[9], m[10]) || 1;
+    const ax = m[8] / l, ay = m[9] / l, az = m[10] / l, cx = m[12], cy = m[13], cz = m[14];
+    const memo = new Map();
+    const depth = (o) => {
+      if (!o || !o.matrixWorld) return 0;
+      let d = memo.get(o);
+      if (d === undefined) {
+        const e = o.matrixWorld.elements, g = o.geometry, bs = g && g.boundingSphere;
+        let x = e[12], y = e[13], z = e[14];
+        if (bs && bs.center) { const c = bs.center; x = xfX(e, c.x, c.y, c.z); y = xfY(e, c.x, c.y, c.z); z = xfZ(e, c.x, c.y, c.z); }
+        d = -((x - cx) * ax + (y - cy) * ay + (z - cz) * az);
+        memo.set(o, d);
+      }
+      return d;
+    };
+    return (a, b) => (a.groupOrder !== b.groupOrder ? a.groupOrder - b.groupOrder
+      : a.renderOrder !== b.renderOrder ? a.renderOrder - b.renderOrder
+        : (depth(b.object) - depth(a.object)) || (a.id - b.id));
   }
   function renderFlat(st, scene, camera) {
     hookSpark(st, scene);
@@ -1418,8 +1479,104 @@ function dxrThree(core) {
       }
       if (!bs || !(bs.radius >= 0) || !isFinite(bs.radius)) return;
       const m = o.matrixWorld.elements, c = bs.center;
-      more = cb(xfX(m, c.x, c.y, c.z), xfY(m, c.x, c.y, c.z), xfZ(m, c.x, c.y, c.z), bs.radius * maxScale(m)) !== false;
+      // The geometry's box too (7th argument, { m, min, max }): far tighter than the sphere along a long
+      // object's short axis (a car from the side: its width, not its length).
+      let box;
+      if (g && !o.isSkinnedMesh && !o.isInstancedMesh) {
+        if (!g.boundingBox && typeof g.computeBoundingBox === 'function') { try { g.computeBoundingBox(); } catch (e) { /* ignore */ } }
+        const bb = g.boundingBox;
+        if (bb && isFinite(bb.min.x) && isFinite(bb.max.x)) box = { m, min: [bb.min.x, bb.min.y, bb.min.z], max: [bb.max.x, bb.max.y, bb.max.z] };
+      }
+      more = cb(xfX(m, c.x, c.y, c.z), xfY(m, c.x, c.y, c.z), xfZ(m, c.x, c.y, c.z), bs.radius * maxScale(m), undefined, false, box) !== false;
     });
+  }
+  // A ray from the page camera through NDC (nx, ny), tested against the scene the camera last drew:
+  // meshes by their triangles (bounding sphere first; both faces; the bind pose for skinned meshes),
+  // everything else (splats, points, instanced meshes) by its bounds, nearest hit wins. three's own
+  // Raycaster is not reachable from a bundled page, so the test is done here; it runs once per click.
+  const PICK_TRIS = 4e6; // beyond this many triangles in total, the rest are taken by their bounds
+  function pickPoint(scene, cam, nx, ny) {
+    if (!scene || !cam || !cam.projectionMatrixInverse || !cam.matrixWorld) return null;
+    const pi = cam.projectionMatrixInverse.elements, mw = cam.matrixWorld.elements;
+    const un = (z) => { // NDC -> world (any clip convention: z 0.25 and 0.75 lie inside both)
+      const x = nx, y = ny, w = pi[3] * x + pi[7] * y + pi[11] * z + pi[15];
+      const vx = (pi[0] * x + pi[4] * y + pi[8] * z + pi[12]) / w, vy = (pi[1] * x + pi[5] * y + pi[9] * z + pi[13]) / w, vz = (pi[2] * x + pi[6] * y + pi[10] * z + pi[14]) / w;
+      return [xfX(mw, vx, vy, vz), xfY(mw, vx, vy, vz), xfZ(mw, vx, vy, vz)];
+    };
+    const a = un(0.25), b = un(0.75), cp = [mw[12], mw[13], mw[14]];
+    let o, d;
+    if (cam.isOrthographicCamera) {
+      const fl = Math.hypot(mw[8], mw[9], mw[10]) || 1, f = [-mw[8] / fl, -mw[9] / fl, -mw[10] / fl];
+      const k = (a[0] - cp[0]) * f[0] + (a[1] - cp[1]) * f[1] + (a[2] - cp[2]) * f[2];
+      o = [a[0] - f[0] * k, a[1] - f[1] * k, a[2] - f[2] * k]; d = f;
+    } else {
+      o = cp; d = [b[0] - cp[0], b[1] - cp[1], b[2] - cp[2]];
+    }
+    const dl = Math.hypot(d[0], d[1], d[2]);
+    if (!(dl > 0)) return null;
+    d = [d[0] / dl, d[1] / dl, d[2] / dl];
+    const near = cam.near > 0 ? cam.near : 0;
+    // Ray vs sphere: the entry distance, or -1 on a miss.
+    const sphere = (cx, cy, cz, r) => {
+      const lx = cx - o[0], ly = cy - o[1], lz = cz - o[2], tc = lx * d[0] + ly * d[1] + lz * d[2];
+      const d2 = lx * lx + ly * ly + lz * lz - tc * tc;
+      if (d2 > r * r) return -1;
+      const th = Math.sqrt(r * r - d2), t0 = tc - th, t1 = tc + th;
+      return t1 < near ? -1 : Math.max(t0, near);
+    };
+    let best = Infinity, tris = 0, bound = Infinity, boundP = null;
+    const boundHit = (cx, cy, cz, r) => {
+      if (Math.hypot(cx - o[0], cy - o[1], cz - o[2]) <= r) return; // a sky dome or room around the camera is no object
+      const t = sphere(cx, cy, cz, r);
+      if (t >= 0 && t < bound) {
+        // The bounds' centre pulled onto the ray: the point of the ray nearest the centre.
+        const tc = Math.max(near, (cx - o[0]) * d[0] + (cy - o[1]) * d[1] + (cz - o[2]) * d[2]);
+        bound = t; boundP = [o[0] + d[0] * tc, o[1] + d[1] * tc, o[2] + d[2] * tc];
+      }
+    };
+    scene.traverseVisible((ob) => {
+      if (cam.layers && ob.layers && typeof cam.layers.test === 'function' && !cam.layers.test(ob.layers)) return;
+      if (isSparkRenderer(ob)) return;
+      const g = ob.geometry, pos = g && g.attributes && g.attributes.position;
+      if (isSplatMesh(ob) || !ob.isMesh || ob.isInstancedMesh || !pos) return;
+      if (!g.boundingSphere && typeof g.computeBoundingSphere === 'function') { try { g.computeBoundingSphere(); } catch (e) { /* ignore */ } }
+      const bs = g.boundingSphere, m = ob.matrixWorld.elements;
+      if (!bs || !isFinite(bs.radius)) return;
+      const t0 = sphere(xfX(m, bs.center.x, bs.center.y, bs.center.z), xfY(m, bs.center.x, bs.center.y, bs.center.z), xfZ(m, bs.center.x, bs.center.y, bs.center.z), bs.radius * maxScale(m));
+      if (t0 < 0 || t0 >= best) return;
+      const idx = g.index, n = idx ? idx.count : pos.count;
+      const start = Math.max(0, (g.drawRange && g.drawRange.start) || 0), end = Math.min(n, start + ((g.drawRange && isFinite(g.drawRange.count)) ? g.drawRange.count : n));
+      if (tris + (end - start) / 3 > PICK_TRIS) { boundHit(xfX(m, bs.center.x, bs.center.y, bs.center.z), xfY(m, bs.center.x, bs.center.y, bs.center.z), xfZ(m, bs.center.x, bs.center.y, bs.center.z), bs.radius * maxScale(m)); return; }
+      tris += (end - start) / 3;
+      // The ray in the mesh's own space: t keeps its world meaning (an affine map keeps the parameter).
+      const inv = core.invert4(m);
+      const lo = [xfX(inv, o[0], o[1], o[2]), xfY(inv, o[0], o[1], o[2]), xfZ(inv, o[0], o[1], o[2])];
+      const ld = [inv[0] * d[0] + inv[4] * d[1] + inv[8] * d[2], inv[1] * d[0] + inv[5] * d[1] + inv[9] * d[2], inv[2] * d[0] + inv[6] * d[1] + inv[10] * d[2]];
+      const raw = pos.array && !pos.isInterleavedBufferAttribute && pos.itemSize === 3 && !pos.normalized ? pos.array : null;
+      const P = raw ? (i, k) => raw[i * 3 + k] : (i, k) => (k === 0 ? pos.getX(i) : k === 1 ? pos.getY(i) : pos.getZ(i));
+      const I = idx ? (idx.array ? (j) => idx.array[j] : (j) => idx.getX(j)) : (j) => j;
+      for (let j = start; j + 2 < end; j += 3) {
+        const i0 = I(j), i1 = I(j + 1), i2 = I(j + 2);
+        const ax = P(i0, 0), ay = P(i0, 1), az = P(i0, 2);
+        const e1x = P(i1, 0) - ax, e1y = P(i1, 1) - ay, e1z = P(i1, 2) - az;
+        const e2x = P(i2, 0) - ax, e2y = P(i2, 1) - ay, e2z = P(i2, 2) - az;
+        const px = ld[1] * e2z - ld[2] * e2y, py = ld[2] * e2x - ld[0] * e2z, pz = ld[0] * e2y - ld[1] * e2x;
+        const det = e1x * px + e1y * py + e1z * pz;
+        if (Math.abs(det) < 1e-12) continue;
+        const inv_ = 1 / det, tx = lo[0] - ax, ty = lo[1] - ay, tz = lo[2] - az;
+        const u = (tx * px + ty * py + tz * pz) * inv_;
+        if (u < 0 || u > 1) continue;
+        const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+        const v = (ld[0] * qx + ld[1] * qy + ld[2] * qz) * inv_;
+        if (v < 0 || u + v > 1) continue;
+        const t = (e2x * qx + e2y * qy + e2z * qz) * inv_;
+        if (t >= near && t < best) best = t;
+      }
+    });
+    if (best < Infinity) return { x: o[0] + d[0] * best, y: o[1] + d[1] * best, z: o[2] + d[2] * best };
+    // No triangle: splats, points, lines, sprites, instanced meshes, by their bounds (forEachBounds).
+    forEachBounds(scene, cam, (x, y, z, r) => { boundHit(x, y, z, r); });
+    return boundP ? { x: boundP[0], y: boundP[1], z: boundP[2] } : null;
   }
   const xfX = (m, x, y, z) => m[0] * x + m[4] * y + m[8] * z + m[12];
   const xfY = (m, x, y, z) => m[1] * x + m[5] * y + m[9] * z + m[13];

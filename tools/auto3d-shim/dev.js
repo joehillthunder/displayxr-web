@@ -34,7 +34,7 @@ function dxrDev(core, ctl) {
     if (!enabled) text = 'DXR auto-3D: OFF for this site  (Ctrl+Alt+3)';
     else if (st && st.active) {
       const s = st.stats;
-      text = `DXR auto-3D ● ${HAS_RIG ? rigMode() : 'display'} rig · depth ${depthOf().toFixed(2)} · conv ${(st.conv.d * site.convScale).toPrecision(3)} (${convText(st)})` +
+      text = `DXR auto-3D ● ${HAS_RIG ? rigMode() : 'display'} rig · depth ${depthOf().toFixed(2)}${core.fitOf(st) < 0.995 ? ` (fit x${core.fitOf(st).toFixed(2)})` : ''} · conv ${(st.conv.d * site.convScale).toPrecision(3)} (${convText(st)})` +
         ` · 3D ${s.stereo} · flat ${s.flat} · replay ${s.replays}` +
         (st.nd ? ' · no 3D display for this window' : st.haveViews ? (st.eyesOn ? '' : ' · eyes lost') : ' · waiting for eyes');
     } else if (busy) text = 'DXR auto-3D: converting…';
@@ -58,6 +58,42 @@ function dxrDev(core, ctl) {
       default: hit = false;
     }
     if (hit) { e.preventDefault(); e.stopImmediatePropagation(); hud(true); }
+  }, true);
+
+  // Ctrl+Alt+click: recentre on the object under the cursor (ctl.focusAt); on nothing, automatic again.
+  // Captured before the page sees it, so the page's own controls do not start an orbit from it.
+  window.addEventListener('pointerdown', (e) => {
+    if (!(e.ctrlKey && e.altKey) || e.shiftKey || e.metaKey || e.button !== 0) return;
+    const st = core.owner;
+    if (!st || !st.active || !st.canvas) return;
+    const r = st.canvas.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    ctl.focusAt(e.clientX, e.clientY);
+    hud(true);
+  }, true);
+
+  // Enter / Space: recentre on the object under the cursor (the view's middle when the cursor is off the
+  // canvas) — one key, asked for on the panel (lepoly, 2026-11-28). Plain keys only while 3D is live and
+  // never while typing or on a focused button / link (they own Enter / Space); Ctrl+Alt+Enter / Space
+  // always. Off with __dxrAuto3DTestCfg / set('recentreKeys', false).
+  let ptr = null;
+  window.addEventListener('pointermove', (e) => { ptr = [e.clientX, e.clientY]; }, { capture: true, passive: true });
+  window.addEventListener('keydown', (e) => {
+    if ((e.code !== 'Enter' && e.code !== 'NumpadEnter' && e.code !== 'Space') || e.shiftKey || e.metaKey || e.repeat) return;
+    const both = e.ctrlKey && e.altKey;
+    if (!both && (e.ctrlKey || e.altKey || T.recentreKeys === false)) return;
+    const st = core.owner;
+    if (!st || !st.active || !st.canvas) return;
+    const t = e.target;
+    if (!both && t && t !== document.body && t !== document.documentElement && t !== st.canvas &&
+        (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A|SUMMARY|OPTION)$/.test(t.tagName) || (t.getAttribute && /^(button|link|textbox|menuitem|tab|checkbox|option)$/.test(t.getAttribute('role') || '')))) return;
+    const r = st.canvas.getBoundingClientRect();
+    const over = ptr && ptr[0] >= r.left && ptr[0] <= r.right && ptr[1] >= r.top && ptr[1] <= r.bottom;
+    const [x, y] = over ? ptr : [r.left + r.width / 2, r.top + r.height / 2];
+    e.preventDefault(); e.stopImmediatePropagation();
+    ctl.focusAt(x, y);
+    hud(true);
   }, true);
 
   // ------------------------------------------------------------ diagnostics
