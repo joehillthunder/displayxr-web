@@ -307,6 +307,7 @@ function dxrPlayCanvas(core) {
       // device.setResolution) never told setResolution, so its size is taken from the canvas.
       st.L.w = realW(st.canvas); st.L.h = realH(st.canvas);
     },
+    resize(st) { if (applyRealSize(st)) st.app.renderNextFrame = true; }, // the guard's resolution step (core lowerRes)
     afterActive(st) {
       st.cam = st.qualifyCam;
       trapCanvasSize(st);

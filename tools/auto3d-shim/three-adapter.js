@@ -190,6 +190,7 @@ function dxrThree(core) {
       };
     },
     beforeActive: (st) => core.virtualizeCanvas(st, () => { if (applyRealSize(st)) repaintNow(st); }),
+    resize(st) { if (applyRealSize(st)) repaintNow(st); }, // the guard's resolution step (core lowerRes)
     afterActive(st) {
       applyRealSize(st);
       const camera = st.mainCam;

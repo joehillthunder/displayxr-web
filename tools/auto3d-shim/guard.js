@@ -40,6 +40,11 @@
 // the Spark pages, whose 2D rate was 58 fps: their slow phase was the load, not the conversion). The
 // page's 2D draws during the wait are the retry's baseline, so the second trip is judged against them
 // when there are enough. A second trip blocks for the document: report 'guard', nothing saved.
+// v0.7.15: before ANY of that, the first slow window lowers the 3D resolution (core lowerRes: every eye
+// x T.guardResScale, 0.7, for the rest of the document) and stays 3D; the window starts over at the
+// new size, and only a slow window after that takes the trip above. Asked for on the panel: lepoly's
+// car ran 13.6-14.7 fps at 1536x1894 per eye and went 2D for the rest of the page. Adapters without
+// ad.resize (Babylon.js, which sizes through its hardware scaling level) keep the old path.
 function dxrGuard(core) {
   const T = core.T;
   const RING = 60, MAX_DT = 250, MIN_BASE = 20, ARM_MS = 1000;
@@ -115,7 +120,15 @@ function dxrGuard(core) {
     s.dts.push(dt); s.sum += dt;
     if (s.sum < T.guardMs) return;
     const fps = (1000 * s.dts.length) / s.sum;
-    if (fps < T.guardFps && (!s.base || fps < GUARD_REL * s.base)) { trip(st, fps, s.base); return; }
+    if (fps < T.guardFps && (!s.base || fps < GUARD_REL * s.base)) {
+      // First, a lower resolution instead of 2D (v0.7.15), once per document; judged again from scratch.
+      const step = core.lowerRes(st);
+      if (step) {
+        core.info(`${in3D(fps, s.base)} — lower 3D resolution instead of 2D: eye ${step} (x${T.guardResScale} per axis)`);
+        resetWindow(s); core.notify(); return;
+      }
+      trip(st, fps, s.base); return;
+    }
     while (s.dts.length && s.sum - s.dts[0] >= T.guardMs) s.sum -= s.dts.shift();
   };
 

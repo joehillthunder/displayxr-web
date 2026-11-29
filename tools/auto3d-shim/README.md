@@ -997,7 +997,12 @@ woven tile is **not yet judged on the panel** (see [Verified](#verified-and-what
 ### The frame-rate guard, the GL clamp, reduced motion
 
 - **Guard** (`guard.js`). A page that cannot afford the conversion (two eye draws, the replay, the
-  weave) goes back to 2D for the rest of the document instead of stuttering in 3D. Baseline: the
+  weave) goes back to 2D for the rest of the document instead of stuttering in 3D. **Resolution
+  first (v0.7.15):** the first slow window lowers every eye to `guardResScale` (0.7 per axis, about
+  half the pixels) for the rest of the document and stays 3D (`… — lower 3D resolution instead of 2D:
+  eye 1536x1894 -> 1075x1326`); the window starts over, and only a slow window after that takes the
+  2D path below. three.js and PlayCanvas (`ad.resize`); Babylon.js keeps the old path. lepoly's car
+  ran 13.6–14.7 fps at 1536x1894 per eye and went 2D for the page. Harness: `g-trip`. Baseline: the
   page's own 2D rate from its last 60 draws before the flip (intervals ≤ 250 ms, ≥ 20 needed, else
   no baseline; a render-on-demand page has none). Sampling starts 1 s after the fade-in settles;
   hitches > 250 ms and hidden time are excluded, and a `visibilitychange` starts over. **Warm-up
@@ -1064,6 +1069,7 @@ dev build only.
 | `budgetFront` / `budgetBack` / `fitMin` | 0.0014 / 0.0042 / 0.02 | v0.7.15: the comfort budgets as fractions of the panel width, and the lowest fit |
 | `gpuEyeFb` | `true` | v0.7.15: three.js `WebGPURenderer` (r18x `_quadCache` builds): a frame-buffer target per eye, so a second pass in the frame (lepoly's gizmo) cannot wipe the other eye; `false` = shared (A/B) |
 | `centreSort` | `true` | v0.7.15: three.js transparents sorted once from the page camera for both eyes (both eyes draw stacked glass in the same order), unless the page sets its own sort |
+| `guardResScale` | 0.7 | v0.7.15: the frame-rate guard's first slow window lowers every eye to this × its size and stays 3D; 1 = off (straight to the 2D stand-down + one retry) |
 | `walkSettleMs` | 3000 | v0.7.15: the walk signal starts this long after the scale is set (a page's intro camera move framing its model is not a walk) |
 | `recentreKeys` | `true` | v0.7.15: Enter / Space recentre (dev HUD build) |
 | `openSceneConvM` | 2 | `'fixed'`: the focus distance in front of the page camera, in scene units read as metres |

@@ -113,6 +113,7 @@ function dxrCore(cfg, cap, S) {
                         // worlds run 25-44 fps on the reference box and read well; 24 still reverted them. 24 in 0.5.2, 40 before)
     guardMs: 2000,      // ... (and below 0.6 x the page's 2D rate, when it has one; was 0.8)
     guardWarmupMs: 4000, // ... no guard window starts within this long after the cover drop (a page still loading its assets)
+    guardResScale: 0.7, // the guard's FIRST trip lowers every eye to this x its size (about half the pixels) and stays 3D; the 2D stand-down + one retry come after (adapters with ad.resize: three.js, PlayCanvas). 1 = off (lepoly's car: 13.6-14.7 fps at 1536x1894 per eye, 2026-11-28)
     guardRetryMs: 6000,  // ... the first trip stands down, then retries once after at least this long, whatever the 2D rate ...
     guardSteadyMs: 2000, // ... once the page's own 2D rate has been steady this long (a page still streaming is not judged again yet) ...
     guardRetryMaxMs: 30000, // ... or after this long at the latest
@@ -343,6 +344,17 @@ function dxrCore(cfg, cap, S) {
   // 1536x3915, store pixels 2.5× taller than wide and 2.5× the pixels the width allows (#319,
   // arrival.space). The Babylon adapter sizes by the same rule (one factor through its hardware
   // scaling level).
+  // The frame-rate guard's resolution step (v0.7.15): every eye x this factor, for the rest of the
+  // document. Set by lowerRes(st), once; 1 until then.
+  let resScale = 1;
+  function lowerRes(st) {
+    const k = +T.guardResScale;
+    if (resScale < 1 || !(k > 0 && k < 1) || !st.ad.resize) return null;
+    const before = st.R ? `${st.R.eyeW}x${st.R.eyeH}` : '?';
+    resScale = k;
+    try { st.ad.resize(st); } catch (e) { warnOnce('lowres', 'resolution step failed', e); return null; }
+    return `${before} -> ${st.R ? `${st.R.eyeW}x${st.R.eyeH}` : '?'}`;
+  }
   function realSizeFor(st) {
     const L = st.L, c = st.canvas;
     const cw = c.clientWidth, ch = c.clientHeight;
@@ -355,6 +367,7 @@ function dxrCore(cfg, cap, S) {
       if (sf) st.lim = sf.limit(); // cached per canvas: a context's limits do not change
     }
     const lim = T.glLimit > 0 ? T.glLimit : st.lim || Infinity;
+    if (resScale < 1) { eyeW = Math.max(2, Math.round(eyeW * resScale)); eyeH = Math.max(2, Math.round(eyeH * resScale)); }
     return fitEyes(eyeW, eyeH, lim);
   }
   // The eye pair wanted (eyeW x eyeH each, side by side) fitted by one factor into the width cap, the
@@ -1951,7 +1964,7 @@ function dxrCore(cfg, cap, S) {
     registerEngine(name) { if (!engines.includes(name)) engines.push(name); },
     info, warnOnce, clamp, now, desc, realW, realH, CANVAS_W, CANVAS_H,
     newState, noteFlat, considerActivation, canvasPlacement, cssEffect, flip, stand, monoDrawn, drew, yieldTo, notify, turnOff, save, standDownForGood, wake,
-    realSizeFor, fitEyes, virtualizeCanvas, unvirtualizeCanvas,
+    realSizeFor, fitEyes, lowerRes, virtualizeCanvas, unvirtualizeCanvas,
     buildRig, pivotOffset, eyePose, estimateSubjectDistance, estimateConvergence, invert4, fakeViews,
     makeCover, dropCover, takeOutCover, surfaces, surfaceOf, readGlEye: surfaces.readGlEye,
     rigMode, depthOf, convSource, convText, rampK, flatNote, statusOf, setEnabled, fitOf,

@@ -541,6 +541,7 @@ function dxrCore(cfg, cap, S) {
     guardFps: 15,       // frame-rate guard (guard.js): back to 2D when 3D runs below this over guardMs ... (David 2026-09-28: heavy splat
     guardMs: 2000,      // ... (and below 0.6 x the page's 2D rate, when it has one; was 0.8)
     guardWarmupMs: 4000, // ... no guard window starts within this long after the cover drop (a page still loading its assets)
+    guardResScale: 0.7, // the guard's FIRST trip lowers every eye to this x its size (about half the pixels) and stays 3D; the 2D stand-down + one retry come after (adapters with ad.resize: three.js, PlayCanvas). 1 = off (lepoly's car: 13.6-14.7 fps at 1536x1894 per eye, 2026-11-28)
     guardRetryMs: 6000,  // ... the first trip stands down, then retries once after at least this long, whatever the 2D rate ...
     guardSteadyMs: 2000, // ... once the page's own 2D rate has been steady this long (a page still streaming is not judged again yet) ...
     guardRetryMaxMs: 30000, // ... or after this long at the latest
@@ -673,6 +674,15 @@ function dxrCore(cfg, cap, S) {
     return st;
   }
 
+  let resScale = 1;
+  function lowerRes(st) {
+    const k = +T.guardResScale;
+    if (resScale < 1 || !(k > 0 && k < 1) || !st.ad.resize) return null;
+    const before = st.R ? `${st.R.eyeW}x${st.R.eyeH}` : '?';
+    resScale = k;
+    try { st.ad.resize(st); } catch (e) { warnOnce('lowres', 'resolution step failed', e); return null; }
+    return `${before} -> ${st.R ? `${st.R.eyeW}x${st.R.eyeH}` : '?'}`;
+  }
   function realSizeFor(st) {
     const L = st.L, c = st.canvas;
     const cw = c.clientWidth, ch = c.clientHeight;
@@ -685,6 +695,7 @@ function dxrCore(cfg, cap, S) {
       if (sf) st.lim = sf.limit(); // cached per canvas: a context's limits do not change
     }
     const lim = T.glLimit > 0 ? T.glLimit : st.lim || Infinity;
+    if (resScale < 1) { eyeW = Math.max(2, Math.round(eyeW * resScale)); eyeH = Math.max(2, Math.round(eyeH * resScale)); }
     return fitEyes(eyeW, eyeH, lim);
   }
   function fitEyes(eyeW, eyeH, lim) {
@@ -1863,7 +1874,7 @@ function dxrCore(cfg, cap, S) {
     registerEngine(name) { if (!engines.includes(name)) engines.push(name); },
     info, warnOnce, clamp, now, desc, realW, realH, CANVAS_W, CANVAS_H,
     newState, noteFlat, considerActivation, canvasPlacement, cssEffect, flip, stand, monoDrawn, drew, yieldTo, notify, turnOff, save, standDownForGood, wake,
-    realSizeFor, fitEyes, virtualizeCanvas, unvirtualizeCanvas,
+    realSizeFor, fitEyes, lowerRes, virtualizeCanvas, unvirtualizeCanvas,
     buildRig, pivotOffset, eyePose, estimateSubjectDistance, estimateConvergence, invert4, fakeViews,
     makeCover, dropCover, takeOutCover, surfaces, surfaceOf, readGlEye: surfaces.readGlEye,
     rigMode, depthOf, convSource, convText, rampK, flatNote, statusOf, setEnabled, fitOf,
@@ -2081,7 +2092,14 @@ function dxrGuard(core) {
     s.dts.push(dt); s.sum += dt;
     if (s.sum < T.guardMs) return;
     const fps = (1000 * s.dts.length) / s.sum;
-    if (fps < T.guardFps && (!s.base || fps < GUARD_REL * s.base)) { trip(st, fps, s.base); return; }
+    if (fps < T.guardFps && (!s.base || fps < GUARD_REL * s.base)) {
+      const step = core.lowerRes(st);
+      if (step) {
+        core.info(`${in3D(fps, s.base)} — lower 3D resolution instead of 2D: eye ${step} (x${T.guardResScale} per axis)`);
+        resetWindow(s); core.notify(); return;
+      }
+      trip(st, fps, s.base); return;
+    }
     while (s.dts.length && s.sum - s.dts[0] >= T.guardMs) s.sum -= s.dts.shift();
   };
 
@@ -2802,6 +2820,7 @@ function dxrThree(core) {
       };
     },
     beforeActive: (st) => core.virtualizeCanvas(st, () => { if (applyRealSize(st)) repaintNow(st); }),
+    resize(st) { if (applyRealSize(st)) repaintNow(st); }, // the guard's resolution step (core lowerRes)
     afterActive(st) {
       applyRealSize(st);
       const camera = st.mainCam;
@@ -4187,6 +4206,7 @@ function dxrPlayCanvas(core) {
     beforeActive(st) {
       st.L.w = realW(st.canvas); st.L.h = realH(st.canvas);
     },
+    resize(st) { if (applyRealSize(st)) st.app.renderNextFrame = true; }, // the guard's resolution step (core lowerRes)
     afterActive(st) {
       st.cam = st.qualifyCam;
       trapCanvasSize(st);

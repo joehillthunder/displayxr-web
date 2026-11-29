@@ -197,6 +197,10 @@ export default function cases({ P, NEW, MARKS }) {
         t('back to 2D, both layers closed', S && !S.active && !S.releasing && O.closes.length === 2, `active ${S && S.active}, closes ${O.closes.length}`);
         t('exactly ONE retry: two sessions and two layers, still two 5 s after the block while the page keeps drawing', O.sessions === 2 && O.layers === 2 && r.at.sessions === 2, `sessions ${r.at.sessions} -> ${O.sessions}, layers ${O.layers}`);
         const lines = r.log.filter((l) => /back to 2D: frame-rate guard/.test(l));
+        const step = r.log.findIndex((l) => /lower 3D resolution instead of 2D: eye (\d+)x(\d+) -> (\d+)x(\d+)/.test(l)), first2D = r.log.findIndex((l) => /back to 2D: frame-rate guard/.test(l));
+        const sm = step >= 0 ? /eye (\d+)x(\d+) -> (\d+)x(\d+)/.exec(r.log[step]) : null;
+        t('v0.7.15: the first slow window lowers the resolution (eye x0.7) and stays 3D; 2D only after it',
+          !!sm && first2D > step && Math.abs(+sm[3] - 0.7 * +sm[1]) <= 2 && Math.abs(+sm[4] - 0.7 * +sm[2]) <= 2, step >= 0 ? r.log[step] : 'no resolution-step line');
         t('two console lines: the first trip announces the retry, the second the block', lines.length === 2 && /retrying once in 6\.0 s/.test(lines[0]) && /after one retry — 2D for the rest of this page/.test(lines[1]), lines.join(' | ') || '0 lines');
         const st = O.reports.map((x) => x.status), iLive = st.indexOf('live'), iGuard = st.indexOf('guard');
         t('reports: live -> converting (retry wait) -> live (the retry) -> guard', iLive >= 0 && st.slice(iLive, iGuard).includes('converting') && st.slice(iLive + 1, iGuard).includes('live'), st.join(' -> '));
@@ -326,7 +330,7 @@ export default function cases({ P, NEW, MARKS }) {
       // page is fast in 2D by then, which #100 read as "the conversion's fault" and blocked. Now: ONE
       // retry after guardRetryMs whatever the 2D rate, into the loaded page -> live.
       id: 'g-loading-long', name: 'frame-rate guard: 90 ms a frame for 8 s after go-live -> first trip, 2D fast meanwhile, ONE retry anyway -> LIVE',
-      url: P + 'pc-orbit.html', shim: [loadingPrelude(90, 8000), ...NEW], cfg: { guardFps: 15 },
+      url: P + 'pc-orbit.html', shim: [loadingPrelude(90, 8000), ...NEW], cfg: { guardResScale: 1, guardFps: 15 },
       async run(page, h) {
         await page.waitForFunction(() => window.__fakeXR.sessions.length >= 2, { timeout: 40000, polling: 100 });
         await page.waitForFunction(settled(), { timeout: 20000, polling: 100 });
